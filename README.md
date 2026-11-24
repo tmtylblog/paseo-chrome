@@ -56,3 +56,7 @@ npm test
 The tests drive a throwaway headless Chrome, never your own, and need network access the first time to download Chrome DevTools MCP.
 
 The extension's ID is fixed by the public `key` in `extension/manifest.json`, so the plugin can trust requests from it. There's no private key in this repo. If you publish the extension to the Chrome Web Store, it gets a new ID, and `TAB_GROUPS_EXTENSION_ORIGIN` in `plugin/server/tab-groups.ts` needs to match.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
