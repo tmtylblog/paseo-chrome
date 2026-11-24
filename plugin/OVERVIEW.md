@@ -17,6 +17,8 @@ All of these are switches in the extension's popup.
 - **Keep agents in their own tabs** (on by default). Agents only see and use tabs their project opened, plus popups those tabs open. Your own tabs and other projects' tabs are hidden from them and refused. Applies right away.
 - **Ask before scripts and uploads** (on by default). Running JavaScript in a page and uploading a file need your approval; other Chrome tools run without asking. The approval applies to agents started after you change it. While it's on, `javascript:` URLs and scripts set to run as pages load are refused straight away, so navigation can't be used to get round it.
 
+Whatever the settings, agents can only open web pages (`http`, `https`, `data:` and `about:blank`), not Chrome's own pages, extension pages, `view-source:` or local files.
+
 ## What agents get
 
 - A `chrome` MCP server on new agents in projects where Chrome is on.
@@ -31,4 +33,5 @@ All of these are switches in the extension's popup.
 - Tab ownership is kept in memory and starts afresh whenever the Chrome DevTools MCP server restarts, so agents can't reach tabs they opened before a restart.
 - A tab that opens on its own while an agent's tool is running on one of its tabs can be counted as that agent's popup.
 - A blank tab you open yourself at the moment an agent opens one can be grouped with the agent's tabs.
-- Google usage statistics for Chrome DevTools MCP are switched off.
+- Google usage statistics for Chrome DevTools MCP are switched off, and so is sending traced URLs to Google's Chrome UX Report.
+- If a second Paseo project gets the same name as an existing one, both are listed with their folder added, and they start out switched on or off per **Turn on for new projects**.

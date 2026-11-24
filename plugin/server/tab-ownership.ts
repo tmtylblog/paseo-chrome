@@ -9,6 +9,9 @@ const PAGE_LIST_TOOLS = new Set(["list_pages", "new_page"]);
  */
 const ISOLATED_CONTEXT_NAME = /^[A-Za-z0-9 _.-]{1,64}$/;
 
+/** Tools that read the last performance trace, whichever page they're given. */
+const TRACE_READERS = new Set(["performance_stop_trace", "performance_analyze_insight"]);
+
 interface ToolCallParams {
   name?: unknown;
   arguments?: Record<string, unknown>;
@@ -43,10 +46,32 @@ interface ToolResult {
 export class TabOwnership {
   private readonly owners = new Map<number, string>();
   private readonly seen = new Set<number>();
+  /** Chrome DevTools MCP keeps one performance trace for everyone; this is whose it is. */
+  private traceOwner: string | null = null;
 
   reset(): void {
     this.owners.clear();
     this.seen.clear();
+    this.traceOwner = null;
+  }
+
+  /**
+   * Gives `project` the tab a new_page call opened. `before` is every page ID that existed just
+   * before the call, read from the server. The new tab is the selected page in the reply, and it
+   * must be new and have the highest ID: if the page the agent opened stops counting as a page (say
+   * it redirects to an extension page), the server falls back to selecting an existing tab, which
+   * must not be handed over. A tab opened despite an error, such as one held up by a dialog, still
+   * counts.
+   */
+  claimNewPage(reply: JsonRpcMessage, before: Set<number>, project: string): void {
+    const result = reply.result as ToolResult | undefined;
+    const pages = structuredPages(result?.structuredContent?.pages);
+    for (const id of before) this.seen.add(id);
+    const highest = Math.max(...pages.map((page) => page.id), ...before);
+    const opened = pages.find((page) => page.selected);
+    if (opened && !before.has(opened.id) && !this.seen.has(opened.id) && opened.id === highest) {
+      this.owners.set(opened.id, project);
+    }
   }
 
   /** Returns an error reply if the call reaches outside the project's tabs, otherwise null. */
@@ -56,6 +81,9 @@ export class TabOwnership {
     const isolatedContext = params.arguments?.isolatedContext;
     if (isolatedContext !== undefined && !(typeof isolatedContext === "string" && ISOLATED_CONTEXT_NAME.test(isolatedContext))) {
       return toolError(message, "isolatedContext names can only use letters, numbers, spaces, dots, dashes and underscores.");
+    }
+    if (TRACE_READERS.has(String(params.name)) && this.traceOwner !== project) {
+      return toolError(message, "The last performance trace was recorded by another project. Record your own with performance_start_trace.");
     }
     const pageId = params.arguments?.pageId;
     if (typeof pageId !== "number" || this.owners.get(pageId) === project) return null;
@@ -83,11 +111,11 @@ export class TabOwnership {
     const unseen = (page: StructuredPage) => !this.seen.has(page.id);
 
     if (!result.isError) {
-      if (params.name === "new_page") {
-        // new_page runs alone and selects the tab it opened, which is new to us.
-        const opened = pages.filter((page) => page.selected && unseen(page));
-        if (opened.length === 1) this.owners.set(opened[0].id, project);
-      } else if (typeof params.arguments?.pageId === "number") {
+      // While another trace runs, the server refuses with a normal reply that starts with "Error:".
+      const text = result.content?.[0]?.text ?? "";
+      if (params.name === "performance_start_trace" && !text.startsWith("Error:")) this.traceOwner = project;
+      // new_page is handled by claimNewPage.
+      if (params.name !== "new_page" && typeof params.arguments?.pageId === "number") {
         // Popups the call's page opened. With the restriction on, check() made sure it's ours.
         for (const page of openedPages.filter(unseen)) this.owners.set(page.id, project);
       }

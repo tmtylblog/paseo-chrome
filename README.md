@@ -26,9 +26,12 @@ What's enforced:
 Other protections:
 
 - The endpoint only listens on `127.0.0.1` and needs a random token kept in `~/.paseo/real-chrome/token`. Requests from web pages (any with an `Origin` header) are refused, so a site can't reach your browser through it.
-- Only the extension can read or change settings. Agents can't open the extension's pages, because Chrome DevTools MCP refuses `chrome-extension://` URLs.
+- Agents can only open web pages: `http`, `https`, `data:` and `about:blank`. Chrome's own pages (such as `chrome://inspect`, which lists every tab, and `chrome://newtab`, which shows your top sites), extension pages, `view-source:` and local `file:` URLs are refused.
+- Performance traces, which Chrome DevTools MCP keeps one of for everyone, can only be read by the project that recorded them while agents are kept to their own tabs.
+- Only the extension can read or change settings, and agents can't open its pages.
+- Projects are told apart by Paseo's project, not just its name: two different projects with the same name are kept separate.
 - Chrome asks you to approve the debugging connection each time the Paseo daemon starts.
-- The Chrome DevTools MCP version is pinned, and its Google usage statistics are switched off.
+- The Chrome DevTools MCP version is pinned. Its Google usage statistics are switched off, and so is sending traced URLs to Google's Chrome UX Report (CrUX).
 
 What isn't enforced:
 

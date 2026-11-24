@@ -11,6 +11,13 @@ interface HandlerDeps {
 }
 
 /**
+ * Web pages only. Chrome's own pages (chrome://inspect lists every tab, chrome://newtab your top
+ * sites), extension pages, view-source: and local files are all off limits. data: pages run in a
+ * blank origin with none of your logins.
+ */
+const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "data:"]);
+
+/**
  * Handles one MCP message from an agent in `project`, applying the user's settings: projects
  * switched off get no browser, with the tab restriction on agents only reach their own tabs, and
  * while scripts need approval, navigation can't be used to run them.
@@ -30,39 +37,67 @@ export function createHandler({ bridge, settings, ownership, tabGroups }: Handle
     }
     const { restrictToOwnTabs, askBeforeRiskyTools } = settings.get();
     const refused =
-      (askBeforeRiskyTools ? scriptViaNavigation(message) : null) ??
-      (restrictToOwnTabs ? ownership.check(message, project) : null);
+      navigationRefusal(message, askBeforeRiskyTools) ?? (restrictToOwnTabs ? ownership.check(message, project) : null);
     if (refused) return refused;
-    const reply = isNewPage(message)
-      ? await tabGroups.track(project, () => bridge.handle(message))
-      : await bridge.handle(message);
-    return reply && ownership.filter(message, reply, project, restrictToOwnTabs);
+
+    if (!isNewPage(message)) {
+      const reply = await bridge.handle(message);
+      return reply && ownership.filter(message, reply, project, restrictToOwnTabs);
+    }
+    // new_page calls are queued one at a time, so the pages listed just before are all that existed.
+    return tabGroups.track(project, async () => {
+      const before = await pageIds(bridge);
+      const reply = await bridge.handle(message);
+      if (reply && before) ownership.claimNewPage(reply, before, project);
+      return reply && ownership.filter(message, reply, project, restrictToOwnTabs);
+    });
   };
 }
 
+/** Every page ID the server knows of, or null if it couldn't say. */
+async function pageIds(bridge: Pick<ChromeBridge, "handle">): Promise<Set<number> | null> {
+  const reply = await bridge.handle({
+    jsonrpc: "2.0",
+    id: 0,
+    method: "tools/call",
+    params: { name: "list_pages", arguments: {} },
+  });
+  const pages = (reply?.result as { structuredContent?: { pages?: unknown } } | undefined)?.structuredContent?.pages;
+  if (!Array.isArray(pages)) return null;
+  return new Set(pages.map((page) => page?.id).filter((id): id is number => typeof id === "number"));
+}
+
 /**
- * evaluate_script asks the user first, so navigation mustn't be a way round it: a javascript: URL
- * runs in the page it's opened on, and navigate_page's initScript runs in every page it loads.
+ * Refuses navigation to anything but web pages. While scripts need approval, it also refuses the
+ * ways navigation can run them, since evaluate_script asks the user first: a javascript: URL runs
+ * in the page it's opened on, and navigate_page's initScript runs in every page it loads.
  */
-function scriptViaNavigation(message: JsonRpcMessage): JsonRpcMessage | null {
+function navigationRefusal(message: JsonRpcMessage, askBeforeScripts: boolean): JsonRpcMessage | null {
   const params = message.params as { name?: unknown; arguments?: Record<string, unknown> } | undefined;
   if (params?.name !== "new_page" && params?.name !== "navigate_page") return null;
   const args = params.arguments ?? {};
-  const blocked = "The user has asked to approve scripts, so run JavaScript with evaluate_script instead.";
-  if (args.initScript !== undefined) return toolError(message, `initScript isn't available. ${blocked}`);
-  if (typeof args.url === "string" && isScriptUrl(args.url)) {
-    return toolError(message, `javascript: URLs aren't available. ${blocked}`);
+  const askFirst = "The user has asked to approve scripts, so run JavaScript with evaluate_script instead.";
+  if (askBeforeScripts && args.initScript !== undefined) {
+    return toolError(message, `initScript isn't available. ${askFirst}`);
   }
-  return null;
+  if (args.url === undefined) return null;
+
+  const protocol = typeof args.url === "string" ? protocolOf(args.url) : null;
+  if (protocol === "javascript:") {
+    return askBeforeScripts ? toolError(message, `javascript: URLs aren't available. ${askFirst}`) : null;
+  }
+  if (protocol && ALLOWED_PROTOCOLS.has(protocol)) return null;
+  if (protocol === "about:" && /^about:blank$/i.test(String(args.url).trim())) return null;
+  return toolError(message, "Agents can only open web pages (http and https URLs), not browser, extension or local file pages.");
 }
 
 /** Parses the way Chrome does, which drops tabs and line breaks and ignores case in the scheme. */
-function isScriptUrl(url: string): boolean {
+function protocolOf(url: string): string | null {
   try {
-    return new URL(url).protocol === "javascript:";
+    return new URL(url).protocol;
   } catch {
     // Not an absolute URL; check what's left once characters URLs ignore are removed.
-    return /^javascript:/i.test(url.replace(/[\u0000- ]/g, ""));
+    return /^javascript:/i.test(url.replace(/[\u0000- ]/g, "")) ? "javascript:" : null;
   }
 }
 

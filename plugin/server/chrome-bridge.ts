@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 
 export type JsonRpcId = string | number;
 
@@ -142,7 +143,7 @@ export class ChromeBridge {
     const child = spawn(this.options.command, this.options.args, { stdio: ["pipe", "pipe", "pipe"] });
     this.child = child;
 
-    createInterface({ input: child.stdout! }).on("line", (line) => this.onLine(child, line));
+    onNewlines(child.stdout!, (line) => this.onLine(child, line));
     createInterface({ input: child.stderr! }).on("line", (line) => this.options.log(line));
     child.on("error", (error) => this.options.log(`Chrome MCP server failed to start: ${error.message}`));
     child.on("exit", (code) => {
@@ -185,6 +186,7 @@ export class ChromeBridge {
     } catch {
       return;
     }
+    if (!message || typeof message !== "object" || Array.isArray(message)) return;
 
     if (message.method && message.id !== undefined && message.id !== null) {
       // The server asking us something (ping, roots). We declared no client capabilities.
@@ -208,6 +210,25 @@ export class ChromeBridge {
     this.pending.clear();
     for (const resolve of waiting) resolve(errorResponse(reason));
   }
+}
+
+/**
+ * Calls `onLine` for each `\n`-terminated line. MCP's stdio transport separates messages with `\n`
+ * only; readline would also split on U+2028 and U+2029, which JSON leaves unescaped and which web
+ * pages can put in their titles and text.
+ */
+function onNewlines(stream: Readable, onLine: (line: string) => void): void {
+  let buffered = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk: string) => {
+    buffered += chunk;
+    let end: number;
+    while ((end = buffered.indexOf("\n")) !== -1) {
+      const line = buffered.slice(0, end).replace(/\r$/, "");
+      buffered = buffered.slice(end + 1);
+      if (line) onLine(line);
+    }
+  });
 }
 
 function errorResponse(message: string): JsonRpcMessage {

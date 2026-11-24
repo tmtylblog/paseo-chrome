@@ -257,6 +257,28 @@ describe("pages and agents can't claim other tabs", () => {
     assert.equal((await call("Alpha", "take_snapshot", { pageId: mine })).isError, false);
   });
 
+  it("when the server falls back to selecting an existing tab after new_page", () => {
+    // What a page that redirects itself to an extension page causes: the new tab stops counting
+    // as a page, so the reply marks the user's first tab as selected.
+    const ownership = new TabOwnership();
+    const reply = (pages: { id: number; selected: boolean }[]): JsonRpcMessage => ({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { content: [], structuredContent: { pages } },
+    });
+    ownership.claimNewPage(reply([{ id: 1, selected: true }, { id: 2, selected: false }]), new Set([1, 2]), "Alpha");
+    ownership.claimNewPage(reply([{ id: 1, selected: true }]), new Set([1]), "Alpha");
+    const snapshot = (pageId: number): JsonRpcMessage => ({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "take_snapshot", arguments: { pageId } },
+    });
+    assert.notEqual(ownership.check(snapshot(1), "Alpha"), null, "the user's tab wasn't handed over");
+    ownership.claimNewPage(reply([{ id: 1, selected: false }, { id: 3, selected: true }]), new Set([1]), "Alpha");
+    assert.equal(ownership.check(snapshot(3), "Alpha"), null, "a genuinely new tab is");
+  });
+
   it("through an isolated-context name that breaks the page list", async () => {
     const { isError, text } = await call("Alpha", "new_page", {
       url: `${siteUrl}/`,
@@ -308,6 +330,88 @@ describe("asking before scripts and uploads", () => {
     const navigated = await call("Alpha", "navigate_page", { pageId: page, type: "url", url: "javascript:document.title='OK'" });
     assert.equal(navigated.isError, false, navigated.text);
     settings.update({ askBeforeRiskyTools: true });
+  });
+});
+
+describe("what agents can open", () => {
+  it("refuses browser pages, extension pages, view-source and local files", async () => {
+    const page = await openPage("Alpha", `${siteUrl}/`);
+    for (const url of [
+      "chrome://inspect/#pages",
+      "chrome://newtab",
+      "chrome-extension://gjjoeklkbjaaikpjjebjojgjgoaamfmg/popup.html",
+      `view-source:${siteUrl}/`,
+      "file:///C:/Windows/win.ini",
+      "file:///etc/passwd",
+      "devtools://devtools/bundled/inspector.html",
+      "not a url",
+    ]) {
+      const navigated = await call("Alpha", "navigate_page", { pageId: page, type: "url", url });
+      assert.equal(navigated.isError, true, `navigate_page ${url}`);
+      assert.match(navigated.text, /only open web pages/);
+      assert.equal((await call("Alpha", "new_page", { url })).isError, true, `new_page ${url}`);
+    }
+  });
+
+  it("allows web pages, data: pages and about:blank", async () => {
+    const page = await openPage("Alpha", `${siteUrl}/`);
+    for (const url of [`${siteUrl}/?ok`, "data:text/html,hello", "about:blank"]) {
+      const navigated = await call("Alpha", "navigate_page", { pageId: page, type: "url", url });
+      assert.equal(navigated.isError, false, `${url}: ${navigated.text}`);
+    }
+  });
+
+  it("gives the project a new tab whose page opens a dialog straight away", async () => {
+    const opened = await call("Alpha", "new_page", { url: "data:text/html,<script>alert('hi')</script>" });
+    const id = Number(/^(\d+): .*\[selected\]/m.exec(opened.text)?.[1]);
+    assert.ok(id, opened.text);
+    const handled = await call("Alpha", "handle_dialog", { pageId: id, action: "accept" });
+    assert.doesNotMatch(handled.text, /wasn't opened by this project/);
+    assert.equal((await call("Alpha", "close_page", { pageId: id })).isError, false);
+  });
+});
+
+describe("performance traces", () => {
+  it("can only be read by the project that recorded them", async () => {
+    settings.update({ restrictToOwnTabs: true });
+    const betaPage = await openPage("Beta", `${siteUrl}/bank`);
+    const alphaPage = await openPage("Alpha", `${siteUrl}/`);
+    const started = await call("Beta", "performance_start_trace", { pageId: betaPage, reload: true, autoStop: true });
+    assert.equal(started.isError, false, started.text);
+    const insight = await call("Alpha", "performance_analyze_insight", {
+      pageId: alphaPage,
+      insightSetId: "NAVIGATION_0",
+      insightName: "DocumentLatency",
+    });
+    assert.equal(insight.isError, true);
+    assert.match(insight.text, /another project/);
+    assert.doesNotMatch(insight.text, /bank/);
+  });
+
+  it("stay with their project when another project tries to start one meanwhile", async () => {
+    const betaPage = await openPage("Beta", `${siteUrl}/bank`);
+    const alphaPage = await openPage("Alpha", `${siteUrl}/`);
+    const started = await call("Beta", "performance_start_trace", { pageId: betaPage, reload: false, autoStop: false });
+    assert.equal(started.isError, false, started.text);
+    const refused = await call("Alpha", "performance_start_trace", { pageId: alphaPage, reload: false, autoStop: false });
+    assert.match(refused.text, /already running/);
+    assert.equal((await call("Alpha", "performance_stop_trace", { pageId: alphaPage })).isError, true);
+    const stopped = await call("Beta", "performance_stop_trace", { pageId: betaPage });
+    assert.doesNotMatch(stopped.text, /another project/, stopped.text);
+  });
+});
+
+describe("the Chrome MCP connection", () => {
+  it("survives page titles containing Unicode line separators", async () => {
+    const page = await openPage("Alpha", `${siteUrl}/`);
+    const set = await call("Alpha", "evaluate_script", {
+      pageId: page,
+      function: "() => { document.title = 'a\\u2028null\\u2028b\\u2029c'; return true }",
+    });
+    assert.equal(set.isError, false, set.text);
+    const listed = await call("Alpha", "list_pages");
+    assert.equal(listed.isError, false);
+    assert.ok(pageIds(listed.text).includes(page));
   });
 });
 

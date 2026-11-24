@@ -10,7 +10,8 @@ const AUTO_CONNECT = ["--autoConnect"];
  * other `connection` flags to drive a throwaway Chrome instead.
  *
  * Structured content gives the page lists tab ownership is worked out from; it isn't passed on to
- * agents.
+ * agents. File navigations are off so agents can't read local files through the browser, and CrUX
+ * is off so traced URLs aren't sent to Google.
  */
 export function chromeMcpCommand(
   platform: string,
@@ -21,6 +22,8 @@ export function chromeMcpCommand(
     CHROME_DEVTOOLS_MCP_PACKAGE,
     ...connection,
     "--experimentalStructuredContent",
+    "--fileNavigations=false",
+    "--performanceCrux=false",
     "--usageStatistics=false",
   ];
   // Spawned without a shell, and on Windows npx is a .cmd shim.
