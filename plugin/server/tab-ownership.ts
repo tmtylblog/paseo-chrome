@@ -11,6 +11,15 @@ const ISOLATED_CONTEXT_NAME = /^[A-Za-z0-9 _.-]{1,64}$/;
 
 /** Tools that read the last performance trace, whichever page they're given. */
 const TRACE_READERS = new Set(["performance_stop_trace", "performance_analyze_insight"]);
+const TRACE_TOOLS = new Set(["performance_start_trace", "performance_stop_trace"]);
+
+/**
+ * Tools whose replies are about the browser as a whole. The server adds the selected tab's state
+ * (open dialog, emulation) to them, and that tab can be someone else's, so only the page lists are
+ * kept.
+ */
+const PAGE_LIST_REPLIES = new Set(["list_pages", "new_page", "close_page", "select_page"]);
+const PAGE_LIST_HEADINGS = new Set(["## Pages", "## Opened pages"]);
 
 interface ToolCallParams {
   name?: unknown;
@@ -82,12 +91,21 @@ export class TabOwnership {
     if (isolatedContext !== undefined && !(typeof isolatedContext === "string" && ISOLATED_CONTEXT_NAME.test(isolatedContext))) {
       return toolError(message, "isolatedContext names can only use letters, numbers, spaces, dots, dashes and underscores.");
     }
-    if (TRACE_READERS.has(String(params.name)) && this.traceOwner !== project) {
+    const name = String(params.name);
+    if (TRACE_READERS.has(name) && this.traceOwner !== project) {
       return toolError(message, "The last performance trace was recorded by another project. Record your own with performance_start_trace.");
     }
+    if (TRACE_TOOLS.has(name) && params.arguments?.filePath !== undefined) {
+      // A trace file records every tab in the browser, not just the one it was started on.
+      return toolError(message, "Saving performance traces to a file isn't available, because the file would include other tabs.");
+    }
+    if (PAGE_LIST_TOOLS.has(name)) return null;
     const pageId = params.arguments?.pageId;
-    if (typeof pageId !== "number" || this.owners.get(pageId) === project) return null;
-    if (typeof params.name === "string" && PAGE_LIST_TOOLS.has(params.name)) return null;
+    if (typeof pageId !== "number" || !Number.isInteger(pageId)) {
+      // Every page tool names its page. One that doesn't would act on whichever tab is selected.
+      return toolError(message, "Pass the pageId of a tab this project opened.");
+    }
+    if (this.owners.get(pageId) === project) return null;
     return toolError(
       message,
       `Page ${pageId} wasn't opened by this project, so it's off limits. Open your own tab with new_page, or call list_pages to see the tabs this project opened.`,
@@ -128,16 +146,31 @@ export class TabOwnership {
 
     if (!hideOthers || !visible.content) return { ...reply, result: visible };
     const hidden = [...pages, ...openedPages].filter((page) => this.owners.get(page.id) !== project);
+    const listOnly = PAGE_LIST_REPLIES.has(String(params.name));
     return {
       ...reply,
       result: {
         ...visible,
-        content: visible.content.map((part) =>
-          part.type === "text" && part.text ? { ...part, text: hidePages(part.text, hidden) } : part,
-        ),
+        content: visible.content.map((part) => {
+          if (part.type !== "text" || !part.text) return part;
+          const text = listOnly ? onlyPageLists(part.text, Boolean(result.isError)) : part.text;
+          return { ...part, text: hidePages(text, hidden) };
+        }),
       },
     };
   }
+}
+
+/** The page-list sections of a reply, plus its first line if it's an error, which says what went wrong. */
+function onlyPageLists(text: string, isError: boolean): string {
+  const lines = text.split("\n");
+  const kept: string[] = isError && lines[0] && !lines[0].startsWith("#") ? [lines[0]] : [];
+  let inList = false;
+  for (const line of lines) {
+    if (line.startsWith("#")) inList = PAGE_LIST_HEADINGS.has(line);
+    if (inList) kept.push(line);
+  }
+  return kept.join("\n");
 }
 
 function structuredPages(value: unknown): StructuredPage[] {

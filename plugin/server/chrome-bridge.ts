@@ -140,8 +140,16 @@ export class ChromeBridge {
 
   private async startSession(): Promise<Session> {
     this.options.onNewServer?.();
-    const child = spawn(this.options.command, this.options.args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(this.options.command, this.options.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      // The plugin's flags must be the whole configuration: a chrome-devtools-mcp config file the
+      // user keeps for other uses could otherwise switch off page-ID routing, which tab ownership
+      // relies on.
+      env: { ...process.env, CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY: "1" },
+    });
     this.child = child;
+    // A write to a server that has just exited fails with EPIPE; the exit handler deals with it.
+    child.stdin!.on("error", (error) => this.options.log(`Chrome MCP server input closed: ${error.message}`));
 
     onNewlines(child.stdout!, (line) => this.onLine(child, line));
     createInterface({ input: child.stderr! }).on("line", (line) => this.options.log(line));

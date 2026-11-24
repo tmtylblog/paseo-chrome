@@ -1,7 +1,7 @@
 // Runs the plugin's request handling against a throwaway headless Chrome (never your own), so it
 // needs network access the first time to download Chrome DevTools MCP. Run with `npm test`.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -30,6 +30,10 @@ let nextId = 1;
 
 before(async () => {
   home = mkdtempSync(join(tmpdir(), "real-chrome-test-"));
+  // A chrome-devtools-mcp config file that would switch off page-ID routing, where the server
+  // looks for one. The plugin must ignore it.
+  writeFileSync(join(home, "cd4a.config.json"), JSON.stringify({ pageIdRouting: false, categoryExtensions: true }));
+  process.env.PLUGIN_DATA = home;
   settings = new SettingsStore(home);
   const ownership = new TabOwnership();
   bridge = new ChromeBridge({
@@ -279,6 +283,33 @@ describe("pages and agents can't claim other tabs", () => {
     assert.equal(ownership.check(snapshot(3), "Alpha"), null, "a genuinely new tab is");
   });
 
+  it("by leaving out the pageId, even with a config file that makes it optional", async () => {
+    const tools = (await bridge.handle({ jsonrpc: "2.0", id: 0, method: "tools/list" }))?.result as {
+      tools: { name: string; inputSchema: { required?: string[] } }[];
+    };
+    const snapshot = tools.tools.find((tool) => tool.name === "take_snapshot");
+    assert.ok(snapshot?.inputSchema.required?.includes("pageId"), "the config file was ignored");
+    assert.equal(tools.tools.some((tool) => tool.name === "install_extension"), false);
+    const { isError, text } = await call("Alpha", "take_snapshot", {});
+    assert.equal(isError, true);
+    assert.match(text, /Pass the pageId/);
+  });
+
+  it("through the selected tab's dialog or emulation in page-list replies", async () => {
+    await call("Beta", "new_page", { url: "data:text/html,<script>alert('BETA-PRIVATE-DIALOG')</script>" });
+    const listed = await call("Alpha", "list_pages");
+    assert.doesNotMatch(listed.text, /BETA-PRIVATE-DIALOG|dialog/i);
+  });
+
+  it("through a shared isolated context", async () => {
+    const alpha = await call("Alpha", "new_page", { url: `${siteUrl}/`, isolatedContext: "work" });
+    const beta = await call("Beta", "new_page", { url: `${siteUrl}/`, isolatedContext: "work" });
+    const alphaContext = /isolatedContext=(\S+)/.exec(alpha.text)?.[1];
+    const betaContext = /isolatedContext=(\S+)/.exec(beta.text)?.[1];
+    assert.ok(alphaContext && betaContext, `${alpha.text}\n${beta.text}`);
+    assert.notEqual(alphaContext, betaContext);
+  });
+
   it("through an isolated-context name that breaks the page list", async () => {
     const { isError, text } = await call("Alpha", "new_page", {
       url: `${siteUrl}/`,
@@ -388,6 +419,18 @@ describe("performance traces", () => {
     assert.doesNotMatch(insight.text, /bank/);
   });
 
+  it("can't be saved to a file, which would include every tab", async () => {
+    const page = await openPage("Alpha", `${siteUrl}/`);
+    const started = await call("Alpha", "performance_start_trace", {
+      pageId: page,
+      reload: false,
+      autoStop: true,
+      filePath: join(tmpdir(), "trace.json"),
+    });
+    assert.equal(started.isError, true);
+    assert.match(started.text, /include other tabs/);
+  });
+
   it("stay with their project when another project tries to start one meanwhile", async () => {
     const betaPage = await openPage("Beta", `${siteUrl}/bank`);
     const alphaPage = await openPage("Alpha", `${siteUrl}/`);
@@ -398,6 +441,23 @@ describe("performance traces", () => {
     assert.equal((await call("Alpha", "performance_stop_trace", { pageId: alphaPage })).isError, true);
     const stopped = await call("Beta", "performance_stop_trace", { pageId: betaPage });
     assert.doesNotMatch(stopped.text, /another project/, stopped.text);
+  });
+});
+
+describe("limits shared by every project", () => {
+  it("caps timeouts and tags isolated-context names per project", async () => {
+    const seen: JsonRpcMessage[] = [];
+    const recording = createHandler({
+      bridge: { handle: async (message) => (seen.push(message), { jsonrpc: "2.0", id: message.id, result: { content: [] } }) },
+      settings,
+      ownership: new TabOwnership(),
+      tabGroups: new TabGroupHints(),
+    });
+    await recording({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "new_page", arguments: { url: "https://example.com", timeout: 2147483647, isolatedContext: "work" } } }, "Alpha");
+    const call = seen.find((message) => (message.params as { name: string }).name === "new_page")!;
+    const sent = (call.params as { arguments: Record<string, unknown> }).arguments;
+    assert.equal(sent.timeout, 60_000);
+    assert.match(String(sent.isolatedContext), /^work-[0-9a-f]{8}$/);
   });
 });
 

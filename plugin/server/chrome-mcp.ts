@@ -22,6 +22,8 @@ export function chromeMcpCommand(
     CHROME_DEVTOOLS_MCP_PACKAGE,
     ...connection,
     "--experimentalStructuredContent",
+    "--pageIdRouting=true",
+    "--categoryExtensions=false",
     "--fileNavigations=false",
     "--performanceCrux=false",
     "--usageStatistics=false",

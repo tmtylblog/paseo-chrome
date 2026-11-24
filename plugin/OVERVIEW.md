@@ -29,7 +29,8 @@ Whatever the settings, agents can only open web pages (`http`, `https`, `data:` 
 ## Limits
 
 - Agents act in your real browser session, so inside their own tabs they can see and change anything you're logged in to. A page an agent reads can try to talk it into doing something you didn't ask for. The instructions about posting, buying and deleting are guidance, not enforcement.
-- The endpoint listens on 127.0.0.1:47222 and needs a token stored in `~/.paseo/real-chrome/token`. Requests from web pages are refused. Settings live in `~/.paseo/real-chrome/settings.json`. Programs running as you on this computer can read the token and change the settings, just as they could read your Chrome profile. One token covers every project, so anything holding it, including an agent with shell access, can act as any project.
+- The endpoint listens on 127.0.0.1:47222 and needs a token stored in `~/.paseo/real-chrome/token`. Requests from web pages are refused. Settings live in `~/.paseo/real-chrome/settings.json`. Programs running as you on this computer can read the token and change the settings, just as they could read your Chrome profile, and any local program can fake the extension's origin to change settings. One token covers every project, so anything holding it, including an agent with shell access, can act as any project.
+- Agents can write files to the system temp folder without asking, and read them back with tools that ask first while scripts and uploads need approval. One agent can hold up the others for up to 60 seconds a call.
 - Tab ownership is kept in memory and starts afresh whenever the Chrome DevTools MCP server restarts, so agents can't reach tabs they opened before a restart.
 - A tab that opens on its own while an agent's tool is running on one of its tabs can be counted as that agent's popup.
 - A blank tab you open yourself at the moment an agent opens one can be grouped with the agent's tabs.

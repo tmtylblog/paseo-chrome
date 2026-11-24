@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ChromeBridge, JsonRpcMessage } from "./chrome-bridge";
 import type { SettingsStore } from "./settings";
 import type { TabGroupHints } from "./tab-groups";
@@ -16,6 +17,8 @@ interface HandlerDeps {
  * blank origin with none of your logins.
  */
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "data:"]);
+
+const MAX_TIMEOUT_MS = 60_000;
 
 /**
  * Handles one MCP message from an agent in `project`, applying the user's settings: projects
@@ -36,6 +39,7 @@ export function createHandler({ bridge, settings, ownership, tabGroups }: Handle
       );
     }
     const { restrictToOwnTabs, askBeforeRiskyTools } = settings.get();
+    message = withLimits(message, project);
     const refused =
       navigationRefusal(message, askBeforeRiskyTools) ?? (restrictToOwnTabs ? ownership.check(message, project) : null);
     if (refused) return refused;
@@ -52,6 +56,26 @@ export function createHandler({ bridge, settings, ownership, tabGroups }: Handle
       return reply && ownership.filter(message, reply, project, restrictToOwnTabs);
     });
   };
+}
+
+/**
+ * Adjusts arguments every project shares the effects of. Timeouts are capped because several tools
+ * hold one queue in the server for everyone, so a huge timeout would stall every project. Isolated
+ * contexts share cookies by name, so each project's names get a tag of their own.
+ */
+function withLimits(message: JsonRpcMessage, project: string): JsonRpcMessage {
+  const params = message.params as { name?: unknown; arguments?: Record<string, unknown> } | undefined;
+  const args = params?.arguments;
+  if (!args) return message;
+  const next = { ...args };
+  if (typeof next.timeout === "number" && !(next.timeout > 0 && next.timeout <= MAX_TIMEOUT_MS)) {
+    next.timeout = MAX_TIMEOUT_MS;
+  }
+  if (typeof next.isolatedContext === "string") {
+    const tag = createHash("sha256").update(project).digest("hex").slice(0, 8);
+    if (!next.isolatedContext.endsWith(`-${tag}`)) next.isolatedContext = `${next.isolatedContext}-${tag}`;
+  }
+  return { ...message, params: { ...params, arguments: next } };
 }
 
 /** Every page ID the server knows of, or null if it couldn't say. */
