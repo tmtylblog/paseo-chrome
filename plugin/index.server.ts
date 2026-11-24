@@ -19,10 +19,16 @@ export default function contribute(server: PluginServerContext) {
   const log = (message: string) => console.log(message);
   const home = paseoHome();
   const token = readOrCreateToken(home);
-  const bridge = new ChromeBridge({ ...chromeMcpCommand(process.platform), log });
+  const ownership = new TabOwnership();
+  const bridge = new ChromeBridge({
+    ...chromeMcpCommand(process.platform),
+    log,
+    // Page IDs start again from 1 in a new server, so old owners would point at the wrong tabs.
+    onNewServer: () => ownership.reset(),
+  });
   const tabGroups = new TabGroupHints();
   const settings = new SettingsStore(home);
-  const handle = createHandler({ bridge, settings, ownership: new TabOwnership(), tabGroups });
+  const handle = createHandler({ bridge, settings, ownership, tabGroups });
 
   let endpoint: McpEndpoint | null = null;
   const endpointReady = startMcpEndpoint({

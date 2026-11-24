@@ -3,16 +3,26 @@ import type { JsonRpcMessage } from "./chrome-bridge";
 /** Tools that act on Chrome as a whole rather than on one page, and are safe to pass through. */
 const PAGE_LIST_TOOLS = new Set(["list_pages", "new_page"]);
 
-const PAGE_LINE = /^(\d+): /;
+/**
+ * Isolated-context names are printed in page lists, so they're limited to characters that can't
+ * break a list line.
+ */
+const ISOLATED_CONTEXT_NAME = /^[A-Za-z0-9 _.-]{1,64}$/;
 
 interface ToolCallParams {
   name?: unknown;
   arguments?: Record<string, unknown>;
 }
 
+interface StructuredPage {
+  id: number;
+  url?: string;
+  selected?: boolean;
+}
+
 interface ToolResult {
   content?: { type: string; text?: string }[];
-  structuredContent?: Record<string, unknown>;
+  structuredContent?: { pages?: unknown; openedPages?: unknown };
   isError?: boolean;
 }
 
@@ -22,15 +32,31 @@ interface ToolResult {
  * refused, and page lists in replies are cut down to the project's own pages.
  *
  * A project owns the tab `new_page` opens and any popup that opens from one of its tabs while a
- * tool runs. Ownership lives in memory: page IDs restart when the Chrome MCP server does.
+ * tool runs. Which pages those are comes only from the server's structured content (its
+ * `--experimentalStructuredContent` output), never from reply text, because reply text carries
+ * things web pages control, like dialog and console messages and page titles. A page can only be
+ * claimed the first time its ID is seen, so nothing can claim a tab that already existed.
+ *
+ * Ownership lives in memory and is cleared when the Chrome MCP server restarts, since page IDs
+ * start again from 1.
  */
 export class TabOwnership {
   private readonly owners = new Map<number, string>();
+  private readonly seen = new Set<number>();
+
+  reset(): void {
+    this.owners.clear();
+    this.seen.clear();
+  }
 
   /** Returns an error reply if the call reaches outside the project's tabs, otherwise null. */
   check(message: JsonRpcMessage, project: string): JsonRpcMessage | null {
     if (message.method !== "tools/call") return null;
     const params = (message.params ?? {}) as ToolCallParams;
+    const isolatedContext = params.arguments?.isolatedContext;
+    if (isolatedContext !== undefined && !(typeof isolatedContext === "string" && ISOLATED_CONTEXT_NAME.test(isolatedContext))) {
+      return toolError(message, "isolatedContext names can only use letters, numbers, spaces, dots, dashes and underscores.");
+    }
     const pageId = params.arguments?.pageId;
     if (typeof pageId !== "number" || this.owners.get(pageId) === project) return null;
     if (typeof params.name === "string" && PAGE_LIST_TOOLS.has(params.name)) return null;
@@ -43,103 +69,74 @@ export class TabOwnership {
   /**
    * Records pages the call opened and, if `hideOthers`, hides other projects' and the user's pages
    * in the reply. Pages are recorded even while the restriction is off, so switching it on later
-   * doesn't lock agents out of their own tabs.
+   * doesn't lock agents out of their own tabs. The structured content is always stripped, since
+   * agents are only meant to see the text.
    */
   filter(message: JsonRpcMessage, reply: JsonRpcMessage, project: string, hideOthers: boolean): JsonRpcMessage {
     const params = (message.params ?? {}) as ToolCallParams;
     const result = reply.result as ToolResult | undefined;
-    if (message.method !== "tools/call" || !result?.content) return reply;
+    if (message.method !== "tools/call" || !result) return reply;
+    const { structuredContent, ...visible } = result;
 
-    const text = result.content.map((part) => part.text ?? "").join("\n");
-    if (params.name === "new_page" && !result.isError) {
-      const opened = selectedPageId(text);
-      if (opened !== null) this.owners.set(opened, project);
-    }
-    if (typeof params.arguments?.pageId === "number") {
-      for (const id of section(text, "## Opened pages")) this.owners.set(id, project);
-    }
-    if (params.name === "close_page" && !result.isError && typeof params.arguments?.pageId === "number") {
-      const closed = params.arguments.pageId;
-      if (!section(text, "## Pages").includes(closed)) this.owners.delete(closed);
-    }
-    if (!hideOthers) return reply;
+    const pages = structuredPages(structuredContent?.pages);
+    const openedPages = structuredPages(structuredContent?.openedPages);
+    const unseen = (page: StructuredPage) => !this.seen.has(page.id);
 
+    if (!result.isError) {
+      if (params.name === "new_page") {
+        // new_page runs alone and selects the tab it opened, which is new to us.
+        const opened = pages.filter((page) => page.selected && unseen(page));
+        if (opened.length === 1) this.owners.set(opened[0].id, project);
+      } else if (typeof params.arguments?.pageId === "number") {
+        // Popups the call's page opened. With the restriction on, check() made sure it's ours.
+        for (const page of openedPages.filter(unseen)) this.owners.set(page.id, project);
+      }
+      if (params.name === "close_page" && typeof params.arguments?.pageId === "number" && pages.length > 0) {
+        const closed = params.arguments.pageId;
+        if (!pages.some((page) => page.id === closed)) this.owners.delete(closed);
+      }
+    }
+    for (const page of [...pages, ...openedPages]) this.seen.add(page.id);
+
+    if (!hideOthers || !visible.content) return { ...reply, result: visible };
+    const hidden = [...pages, ...openedPages].filter((page) => this.owners.get(page.id) !== project);
     return {
       ...reply,
       result: {
-        ...result,
-        content: result.content.map((part) =>
-          part.type === "text" && part.text ? { ...part, text: this.filterText(part.text, project) } : part,
+        ...visible,
+        content: visible.content.map((part) =>
+          part.type === "text" && part.text ? { ...part, text: hidePages(part.text, hidden) } : part,
         ),
-        ...(result.structuredContent ? { structuredContent: this.filterStructured(result.structuredContent, project) } : {}),
       },
     };
   }
-
-  private filterText(text: string, project: string): string {
-    const lines = text.split("\n");
-    const kept: string[] = [];
-    let inPageList = false;
-    let hidden = 0;
-    for (const line of lines) {
-      if (line.startsWith("## ")) {
-        if (inPageList && hidden > 0) kept.push(hiddenNote(hidden));
-        inPageList = line === "## Pages" || line === "## Opened pages";
-        hidden = 0;
-        kept.push(line);
-        continue;
-      }
-      const match = inPageList ? PAGE_LINE.exec(line) : null;
-      if (match && this.owners.get(Number(match[1])) !== project) {
-        hidden++;
-        continue;
-      }
-      kept.push(line);
-    }
-    if (inPageList && hidden > 0) kept.push(hiddenNote(hidden));
-    return kept.join("\n");
-  }
-
-  private filterStructured(content: Record<string, unknown>, project: string): Record<string, unknown> {
-    const filtered: Record<string, unknown> = { ...content };
-    for (const key of ["pages", "openedPages"]) {
-      const pages = content[key];
-      if (Array.isArray(pages)) {
-        filtered[key] = pages.filter(
-          (page) => typeof page?.id === "number" && this.owners.get(page.id) === project,
-        );
-      }
-    }
-    return filtered;
-  }
 }
 
-function hiddenNote(count: number): string {
-  return `(${count} other tab${count === 1 ? "" : "s"} hidden: they weren't opened by this project)`;
+function structuredPages(value: unknown): StructuredPage[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (page): page is StructuredPage => typeof page?.id === "number" && Number.isInteger(page.id),
+  );
 }
 
-/** The page marked [selected] in a `## Pages` list, which after new_page is the new tab. */
-function selectedPageId(text: string): number | null {
-  for (const line of text.split("\n")) {
-    const match = PAGE_LINE.exec(line);
-    if (match && / \[selected\]/.test(line)) return Number(match[1]);
+/**
+ * Removes the list lines for pages the project mustn't see. A page's line starts with its ID and
+ * contains its URL; page titles and URLs can't contain line breaks, so each page is one line.
+ */
+function hidePages(text: string, hidden: StructuredPage[]): string {
+  if (hidden.length === 0) return text;
+  let count = 0;
+  const kept = text.split("\n").filter((line) => {
+    const page = hidden.find((candidate) => line.startsWith(`${candidate.id}: `));
+    if (!page || (page.url && !line.includes(page.url))) return true;
+    count++;
+    return false;
+  });
+  const ids = new Set(hidden.map((page) => page.id));
+  if (count > 0) {
+    kept.push(`(${ids.size} other tab${ids.size === 1 ? "" : "s"} hidden: they weren't opened by this project)`);
   }
-  return null;
-}
-
-/** Page IDs listed under a heading, up to the next heading. */
-function section(text: string, heading: string): number[] {
-  const ids: number[] = [];
-  let inside = false;
-  for (const line of text.split("\n")) {
-    if (line.startsWith("## ")) {
-      inside = line === heading;
-      continue;
-    }
-    const match = inside ? PAGE_LINE.exec(line) : null;
-    if (match) ids.push(Number(match[1]));
-  }
-  return ids;
+  return kept.join("\n");
 }
 
 export function toolError(message: JsonRpcMessage, text: string): JsonRpcMessage {

@@ -15,7 +15,7 @@ All of these are switches in the extension's popup.
 
 - **Projects.** Chrome is off for every project until you switch it on. A project shows up in the list once it has started an agent. Switching a project off applies right away; switching one on applies to agents started after. **Turn on for new projects** decides what projects you haven't seen yet get.
 - **Keep agents in their own tabs** (on by default). Agents only see and use tabs their project opened, plus popups those tabs open. Your own tabs and other projects' tabs are hidden from them and refused. Applies right away.
-- **Ask before scripts and uploads** (on by default). Running JavaScript in a page and uploading a file need your approval; other Chrome tools run without asking. Applies to agents started after you change it.
+- **Ask before scripts and uploads** (on by default). Running JavaScript in a page and uploading a file need your approval; other Chrome tools run without asking. The approval applies to agents started after you change it. While it's on, `javascript:` URLs and scripts set to run as pages load are refused straight away, so navigation can't be used to get round it.
 
 ## What agents get
 
@@ -27,7 +27,8 @@ All of these are switches in the extension's popup.
 ## Limits
 
 - Agents act in your real browser session, so inside their own tabs they can see and change anything you're logged in to. A page an agent reads can try to talk it into doing something you didn't ask for. The instructions about posting, buying and deleting are guidance, not enforcement.
-- The endpoint listens on 127.0.0.1:47222 and needs a token stored in `~/.paseo/real-chrome/token`. Requests from web pages are refused. Settings live in `~/.paseo/real-chrome/settings.json`. Programs running as you on this computer can read the token and change the settings, just as they could read your Chrome profile.
-- Tab ownership is kept in memory, so after the daemon restarts, agents can't reach tabs they opened before it.
+- The endpoint listens on 127.0.0.1:47222 and needs a token stored in `~/.paseo/real-chrome/token`. Requests from web pages are refused. Settings live in `~/.paseo/real-chrome/settings.json`. Programs running as you on this computer can read the token and change the settings, just as they could read your Chrome profile. One token covers every project, so anything holding it, including an agent with shell access, can act as any project.
+- Tab ownership is kept in memory and starts afresh whenever the Chrome DevTools MCP server restarts, so agents can't reach tabs they opened before a restart.
+- A tab that opens on its own while an agent's tool is running on one of its tabs can be counted as that agent's popup.
 - A blank tab you open yourself at the moment an agent opens one can be grouped with the agent's tabs.
 - Google usage statistics for Chrome DevTools MCP are switched off.

@@ -20,8 +20,8 @@ What's enforced:
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Per-project switch | Off | Chrome is only added to agents in projects you switch on. Switching a project off refuses its agents' calls straight away. |
-| Keep agents in their own tabs | On | Agents only see and act on tabs their project opened (and popups from those tabs). Your tabs and other projects' tabs are hidden and refused. |
-| Ask before scripts and uploads | On | `evaluate_script` and `upload_file` need your approval in Paseo; other Chrome tools run without prompting. |
+| Keep agents in their own tabs | On | Agents only see and act on tabs their project opened (and popups from those tabs). Your tabs and other projects' tabs are hidden and refused. Which tab belongs to whom comes from Chrome DevTools MCP's structured output, never from text a web page could write. Applies right away. |
+| Ask before scripts and uploads | On | `evaluate_script` and `upload_file` need your approval in Paseo; other Chrome tools run without prompting. While it's on, `javascript:` URLs and `navigate_page`'s `initScript` are refused, so navigation can't be used to run scripts instead. The approval prompt applies to agents started after you change it; the refusals apply right away. |
 
 Other protections:
 
@@ -33,7 +33,9 @@ Other protections:
 What isn't enforced:
 
 - The instructions telling agents not to post, message, buy, delete or change account settings without being asked. They're guidance in the agent's system prompt.
-- Anything a program already running as you on the computer could do. It can read the token and change the settings file, just as it could read your Chrome profile.
+- Anything a program already running as you on the computer could do. It can read the token and change the settings file, just as it could read your Chrome profile. One token covers every project, and each connection says which project it's from, so anything holding the token, including an agent with shell access, can act as any project.
+- `data:` URLs still run their own scripts, but in a blank origin with none of your logins.
+- A tab that opens on its own while an agent's tool is running on one of its tabs, for example one you open by hand at that moment, can be counted as a popup of the agent's tab.
 
 ## Install
 

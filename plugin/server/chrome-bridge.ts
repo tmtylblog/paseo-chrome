@@ -16,6 +16,8 @@ export interface ChromeBridgeOptions {
   command: string;
   args: string[];
   log: (message: string) => void;
+  /** Called when a new server process starts, whose page IDs start again from 1. */
+  onNewServer?: () => void;
 }
 
 interface Session {
@@ -136,6 +138,7 @@ export class ChromeBridge {
   }
 
   private async startSession(): Promise<Session> {
+    this.options.onNewServer?.();
     const child = spawn(this.options.command, this.options.args, { stdio: ["pipe", "pipe", "pipe"] });
     this.child = child;
 
