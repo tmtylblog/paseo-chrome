@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Paseo Real Chrome",
+  "version": "1.1.0",
+  "description": "Groups the tabs Paseo agents open by project, and lets you choose which projects can use Chrome and what agents may do.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3ImDlFxmlVjSSoBEHjtW7k0S5ze771emNtmgtu/a88V0Cj6ElyBqoFWzark+IuKJyazVBiA6+XRcngY52ziaCjQYb8V7z3+52evC/3OsjZQ4N/kNmoBTGf652gpGQWaZxLpandFxrxKzx/+7RT5jFcGYYhqPnJXDScEq7FxOU6Tcsqa79GHCUxw07JpjJ63HpGY1ikI2a2NGGfd94lqHj9v1pRPCuBLNCFkbtzWL5b8Efm9IhRJ/v+QjKfuc5jQVeG733EtN6aPZVdpP9bKQ9ua/Oqac3avjD/qP4JHH1XNyLFLiSMX1UGhFTvwvxevfxUKupnwpAslnOzrPaSLC3QIDAQAB",
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:47222/*"
+  ],
+  "action": {
+    "default_title": "Paseo Real Chrome",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

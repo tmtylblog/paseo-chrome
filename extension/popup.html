@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Paseo Real Chrome</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Paseo Real Chrome</h1>
+      <p id="status" class="muted">Connecting to Paseo…</p>
+    </header>
+
+    <main id="settings" hidden>
+      <section>
+        <h2>What agents can do</h2>
+        <label class="row">
+          <span>
+            <strong>Keep agents in their own tabs</strong>
+            <small>Agents only see and use tabs their project opened. Applies right away.</small>
+          </span>
+          <input type="checkbox" role="switch" data-flag="restrictToOwnTabs" />
+        </label>
+        <label class="row">
+          <span>
+            <strong>Ask before scripts and uploads</strong>
+            <small>Agents need your OK to run JavaScript in a page or upload a file. Applies to agents started after you change it.</small>
+          </span>
+          <input type="checkbox" role="switch" data-flag="askBeforeRiskyTools" />
+        </label>
+      </section>
+
+      <section>
+        <h2>Projects</h2>
+        <label class="row">
+          <span>
+            <strong>Turn on for new projects</strong>
+            <small>Whether a project Paseo hasn't seen before gets Chrome.</small>
+          </span>
+          <input type="checkbox" role="switch" data-flag="newProjectsEnabled" />
+        </label>
+        <p class="muted note">Switching a project off applies right away. Switching one on applies to agents started after.</p>
+        <ul id="projects"></ul>
+        <p id="no-projects" class="muted" hidden>Projects appear here once they start an agent.</p>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

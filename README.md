@@ -1,0 +1,58 @@
+# Paseo Real Chrome
+
+A Paseo plugin that lets your agents drive the Chrome you already use, with your logins, cookies and extensions, through [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp). It's for sites that block embedded or automated browsers and only accept a regular Chrome.
+
+It comes in two parts:
+
+- **`plugin/`**: the Paseo plugin. It runs one Chrome DevTools MCP server, shares it with your agents through a local endpoint, and enforces your settings.
+- **`extension/`**: the Paseo Real Chrome extension. Its popup is where you switch things on and off, and it puts each project's tabs in their own tab group.
+
+![The extension popup](docs/popup.png)
+
+## What this can access
+
+Read this before you install it.
+
+An agent with these tools is using **your** browser session. In the tabs it opens it can read anything you're logged in to, click, type, and submit forms as you. A web page it reads can try to talk it into doing something you didn't ask for (prompt injection). The plugin limits how far that can go, but it can't make a signed-in browser safe to hand to an agent that's reading untrusted pages.
+
+What's enforced:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Per-project switch | Off | Chrome is only added to agents in projects you switch on. Switching a project off refuses its agents' calls straight away. |
+| Keep agents in their own tabs | On | Agents only see and act on tabs their project opened (and popups from those tabs). Your tabs and other projects' tabs are hidden and refused. |
+| Ask before scripts and uploads | On | `evaluate_script` and `upload_file` need your approval in Paseo; other Chrome tools run without prompting. |
+
+Other protections:
+
+- The endpoint only listens on `127.0.0.1` and needs a random token kept in `~/.paseo/real-chrome/token`. Requests from web pages (any with an `Origin` header) are refused, so a site can't reach your browser through it.
+- Only the extension can read or change settings. Agents can't open the extension's pages, because Chrome DevTools MCP refuses `chrome-extension://` URLs.
+- Chrome asks you to approve the debugging connection each time the Paseo daemon starts.
+- The Chrome DevTools MCP version is pinned, and its Google usage statistics are switched off.
+
+What isn't enforced:
+
+- The instructions telling agents not to post, message, buy, delete or change account settings without being asked. They're guidance in the agent's system prompt.
+- Anything a program already running as you on the computer could do. It can read the token and change the settings file, just as it could read your Chrome profile.
+
+## Install
+
+1. **Chrome 144 or later.** Open `chrome://inspect/#remote-debugging` and switch on remote debugging.
+2. **The extension.** Open `chrome://extensions`, switch on Developer mode, choose **Load unpacked**, and pick the `extension` folder.
+3. **The plugin.** Node.js with `npx` must be on the Paseo daemon's PATH. Add the `plugin` folder as a local plugin in Paseo, then restart the daemon.
+4. **Choose projects.** Start an agent in a project so it shows up, then click the extension's toolbar icon and switch the project on. Agents started after that get Chrome.
+
+The first time an agent starts, Chrome asks whether to allow the debugging connection.
+
+## Develop
+
+```sh
+cd plugin
+npm ci
+npm run typecheck
+npm test
+```
+
+The tests drive a throwaway headless Chrome, never your own, and need network access the first time to download Chrome DevTools MCP.
+
+The extension's ID is fixed by the public `key` in `extension/manifest.json`, so the plugin can trust requests from it. There's no private key in this repo. If you publish the extension to the Chrome Web Store, it gets a new ID, and `TAB_GROUPS_EXTENSION_ORIGIN` in `plugin/server/tab-groups.ts` needs to match.
