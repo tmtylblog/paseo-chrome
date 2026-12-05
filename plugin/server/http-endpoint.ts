@@ -27,7 +27,7 @@ export interface McpEndpoint {
  * A stateless MCP Streamable HTTP endpoint on loopback. Every agent connects to /mcp, and each
  * message goes to `handle`. Agent requests need the bearer token, and requests from web pages
  * (any with an Origin header) are refused so a site can't reach the browser through it. The
- * Paseo Real Chrome extension, and only it, may call /tab-groups/claim and /settings.
+ * Paseo Chrome extension, and only it, may call /tab-groups/claim and /settings.
  */
 export async function startMcpEndpoint(
   options: EndpointOptions & { port: number; log: (message: string) => void },

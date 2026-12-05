@@ -1,4 +1,4 @@
-Real Chrome gives Paseo agents tools to drive the Chrome browser you already use, with your profile, logins, cookies and extensions. Use it for sites that block embedded or automated browsers and only accept a regular Chrome.
+Paseo Chrome gives Paseo agents tools to drive the Chrome browser you already use, with your profile, logins, cookies and extensions. Use it for sites that block embedded or automated browsers and only accept a regular Chrome.
 
 The plugin runs one Chrome DevTools MCP 1.12.0 server in auto-connect mode and shares it with every agent through a local endpoint, so Chrome asks you to approve the connection once per daemon start rather than once per agent. The connection opens when the first agent starts.
 
@@ -7,7 +7,7 @@ The plugin runs one Chrome DevTools MCP 1.12.0 server in auto-connect mode and s
 - Chrome 144 or later on the daemon machine.
 - Node.js with `npx` on the daemon's PATH. The plugin downloads the MCP package on first start.
 - In Chrome, open `chrome://inspect/#remote-debugging` and switch on remote debugging.
-- Load the Paseo Real Chrome extension in Chrome (`chrome://extensions`, Developer mode, Load unpacked). It's where you choose which projects get Chrome and what agents may do, and it puts each project's tabs in their own tab group.
+- Load the Paseo Chrome extension in Chrome (`chrome://extensions`, Developer mode, Load unpacked). It's where you choose which projects get Chrome and what agents may do, and it puts each project's tabs in their own tab group.
 
 ## Settings
 

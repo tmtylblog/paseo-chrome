@@ -1,4 +1,4 @@
-/** Chrome ID of the Paseo Real Chrome extension, fixed by the key in its manifest. */
+/** Chrome ID of the Paseo Chrome extension, fixed by the key in its manifest. */
 export const TAB_GROUPS_EXTENSION_ORIGIN = "chrome-extension://gjjoeklkbjaaikpjjebjojgjgoaamfmg";
 
 /** How long a finished new_page waits for the extension to claim its tab. */
@@ -10,7 +10,7 @@ interface PendingTab {
 }
 
 /**
- * Tells the Paseo Real Chrome extension which project a newly opened tab belongs to. Chrome's
+ * Tells the Paseo Chrome extension which project a newly opened tab belongs to. Chrome's
  * debugging protocol can't create tab groups, so the extension does the grouping and asks here
  * whenever a blank tab appears.
  *

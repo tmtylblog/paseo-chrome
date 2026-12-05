@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-/** What the user switches on and off from the Paseo Real Chrome extension. */
+/** What the user switches on and off from the Paseo Chrome extension. */
 export interface Settings {
   /** Agents can only see and use tabs their project opened. */
   restrictToOwnTabs: boolean;
