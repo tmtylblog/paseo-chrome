@@ -1,4 +1,4 @@
-// Settings for the Real Chrome plugin. They live with the plugin on the Paseo daemon, so this popup
+// Settings for the Paseo Chrome plugin. They live with the plugin on the Paseo daemon, so this popup
 // only shows and changes them.
 
 const SETTINGS_URL = "http://127.0.0.1:47222/settings";
@@ -18,7 +18,7 @@ async function load() {
   try {
     render(await post({}));
   } catch {
-    showError("Can't reach Paseo. Check that the daemon is running with the Real Chrome plugin.");
+    showError("Can't reach Paseo. Check that the daemon is running with the Paseo Chrome plugin.");
   }
 }
 

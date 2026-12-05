@@ -1,5 +1,5 @@
 // Groups tabs that Paseo agents open, one tab group per project, so they stay apart from your own
-// tabs. The Real Chrome plugin tells us which project each agent-opened tab belongs to.
+// tabs. The Paseo Chrome plugin tells us which project each agent-opened tab belongs to.
 
 const CLAIM_URL = "http://127.0.0.1:47222/tab-groups/claim";
 const COLORS = ["blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];

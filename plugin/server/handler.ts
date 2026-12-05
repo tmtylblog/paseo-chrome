@@ -35,7 +35,7 @@ export function createHandler({ bridge, settings, ownership, tabGroups }: Handle
     if (!settings.isProjectEnabled(project)) {
       return toolError(
         message,
-        `Chrome is switched off for the "${project}" project. The user can switch it on in the Paseo Real Chrome extension.`,
+        `Chrome is switched off for the "${project}" project. The user can switch it on in the Paseo Chrome extension.`,
       );
     }
     const { restrictToOwnTabs, askBeforeRiskyTools } = settings.get();

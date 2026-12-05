@@ -1,11 +1,11 @@
-# Paseo Real Chrome
+# Paseo Chrome
 
 A Paseo plugin that lets your agents drive the Chrome you already use, with your logins, cookies and extensions, through [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp). It's for sites that block embedded or automated browsers and only accept a regular Chrome.
 
 It comes in two parts:
 
 - **`plugin/`**: the Paseo plugin. It runs one Chrome DevTools MCP server, shares it with your agents through a local endpoint, and enforces your settings.
-- **`extension/`**: the Paseo Real Chrome extension. Its popup is where you switch things on and off, and it puts each project's tabs in their own tab group.
+- **`extension/`**: the Paseo Chrome extension. Its popup is where you switch things on and off, and it puts each project's tabs in their own tab group.
 
 ![The extension popup](docs/popup.png)
 

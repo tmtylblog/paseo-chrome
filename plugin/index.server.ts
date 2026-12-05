@@ -39,7 +39,7 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => settings.get(),
     updateSettings: (patch) => {
       const updated = settings.update(patch);
-      log(`Real Chrome settings changed: ${JSON.stringify(updated)}`);
+      log(`Paseo Chrome settings changed: ${JSON.stringify(updated)}`);
       return updated;
     },
     log,
