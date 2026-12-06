@@ -1,7 +1,7 @@
 // Agent Chrome: account rules, input plans and window handling, then the tools against a throwaway
 // headless Google Chrome driven by Patchright (never an account profile). Run with `npm test`.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import { createAgentChromeHandler } from "../server/agent-chrome/handler";
 import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
 import { HumanInput } from "../server/agent-chrome/input";
 import { launchOptions, windowTitle } from "../server/agent-chrome/launch";
+import { loadPatchright, pluginDirectory } from "../server/agent-chrome/load-patchright";
 import { Pacing, siteOf } from "../server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
 import { PowerShellWindows, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
@@ -108,6 +109,40 @@ describe("Agent Chrome accounts", () => {
     const config = parseConfig(example);
     assert.equal(config.host, "MY-AGENT-PC");
     assert.deepEqual(config.accounts.map((a) => a.name), ["work-alice", "work-bob", "personal"]);
+  });
+});
+
+describe("the plugin bundle", () => {
+  // Paseo's plugin compiler follows every import, type-only ones too, into a package's .d.ts files.
+  // Patchright's declarations reference Electron, which a plugin can't resolve, so naming it in any
+  // import from plugin source stops the whole plugin loading (both modes).
+  it("never imports patchright by name from plugin source", () => {
+    const pluginRoot = join(__dirname, "..");
+    const sources = [join(pluginRoot, "index.server.ts"), ...readdirSync(join(pluginRoot, "server"), { recursive: true })
+      .map(String)
+      .filter((file) => /\.tsx?$/.test(file))
+      .map((file) => join(pluginRoot, "server", file))];
+    const offenders = sources.filter((file) =>
+      /(from\s+|import\s*\(\s*|require\s*\(\s*)["']patchright(-core)?(\/[^"']*)?["']/.test(readFileSync(file, "utf8")),
+    );
+    assert.deepEqual(offenders, []);
+  });
+
+  it("finds the plugin folder from Paseo's config to load patchright at runtime", () => {
+    const home = mkdtempSync(join(tmpdir(), "paseo-home-"));
+    const previous = process.env.AGENT_CHROME_PLUGIN_DIR;
+    delete process.env.AGENT_CHROME_PLUGIN_DIR;
+    try {
+      const pluginRoot = join(__dirname, "..");
+      writeFileSync(join(home, "config.json"), JSON.stringify({ plugins: { "real-chrome": { source: "directory", path: pluginRoot } } }));
+      assert.equal(pluginDirectory(home), pluginRoot);
+      assert.equal(typeof loadPatchright(home).launchPersistentContext, "function");
+      writeFileSync(join(home, "config.json"), JSON.stringify({ plugins: {} }));
+      assert.throws(() => loadPatchright(home), /can't find this plugin's folder/);
+    } finally {
+      if (previous !== undefined) process.env.AGENT_CHROME_PLUGIN_DIR = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

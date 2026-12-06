@@ -1,4 +1,4 @@
-import type { Locator, Page } from "patchright";
+import type { Locator, Page } from "./browser-types";
 import { aimAt, clickTiming, movePlan, typePlan, wheelPlan, type Point, type Random } from "./humanize";
 import { readyWindow, type MouseStep, type WindowControl } from "./windows";
 

@@ -1,4 +1,4 @@
-import type { Page } from "patchright";
+import type { Page } from "./browser-types";
 
 /** Frames that serve a bot challenge, and whose they are. */
 const CHALLENGE_FRAMES: [RegExp, string][] = [

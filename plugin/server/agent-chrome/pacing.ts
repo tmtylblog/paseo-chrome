@@ -1,4 +1,4 @@
-import type { Page } from "patchright";
+import type { Page } from "./browser-types";
 import type { Random } from "./humanize";
 
 const clamp = (x: number, a: number, b: number) => Math.min(b, Math.max(a, x));

@@ -1,0 +1,101 @@
+/**
+ * The parts of Patchright's API that Agent Chrome uses, as local types.
+ *
+ * Paseo's plugin compiler follows every import, type-only ones included, into a dependency's
+ * declaration files, and Patchright's declarations reference Electron, which a plugin can't
+ * resolve. So no plugin source may name "patchright" in an import: these structural types stand in
+ * for its own, and the package is loaded at runtime by loadPatchright().
+ */
+
+export interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface JSHandle {
+  evaluate<R, A>(fn: (value: unknown, arg: A) => R, arg: A): Promise<R>;
+  dispose(): Promise<void>;
+}
+
+export interface ElementHandle extends JSHandle {
+  boundingBox(): Promise<Box | null>;
+}
+
+export interface Locator {
+  boundingBox(): Promise<Box | null>;
+  scrollIntoViewIfNeeded(): Promise<void>;
+  evaluate<R>(fn: (element: never) => R): Promise<R>;
+  elementHandle(options?: { timeout?: number }): Promise<ElementHandle>;
+  selectOption(value: string): Promise<unknown>;
+  setInputFiles(files: string): Promise<void>;
+  first(): Locator;
+  waitFor(options?: { timeout?: number }): Promise<void>;
+}
+
+export interface Dialog {
+  type(): string;
+  message(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
+}
+
+export interface Frame {
+  url(): string;
+  frameElement(): Promise<ElementHandle>;
+}
+
+interface Keyboard {
+  down(key: string): Promise<void>;
+  up(key: string): Promise<void>;
+}
+
+interface Mouse {
+  move(x: number, y: number): Promise<void>;
+  down(): Promise<void>;
+  up(): Promise<void>;
+  wheel(deltaX: number, deltaY: number): Promise<void>;
+}
+
+type NavigationOptions = { timeout?: number; waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit" };
+
+export interface Page {
+  readonly keyboard: Keyboard;
+  readonly mouse: Mouse;
+  url(): string;
+  title(): Promise<string>;
+  isClosed(): boolean;
+  goto(url: string, options?: NavigationOptions): Promise<unknown>;
+  goBack(options?: NavigationOptions): Promise<unknown>;
+  goForward(options?: NavigationOptions): Promise<unknown>;
+  reload(options?: NavigationOptions): Promise<unknown>;
+  close(): Promise<void>;
+  bringToFront(): Promise<void>;
+  opener(): Promise<Page | null>;
+  frames(): Frame[];
+  mainFrame(): Frame;
+  locator(selector: string): Locator;
+  getByText(text: string): Locator;
+  ariaSnapshot(options?: { mode?: "ai" | "default"; timeout?: number }): Promise<string>;
+  screenshot(options?: { clip?: Box; timeout?: number }): Promise<Buffer>;
+  /** Patchright's evaluate: the last argument picks the isolated world (true, the default) or the page's own. */
+  evaluate(expression: string, arg?: unknown, options?: undefined, isolatedContext?: boolean): Promise<unknown>;
+  evaluateHandle(expression: string, arg?: unknown, options?: undefined, isolatedContext?: boolean): Promise<JSHandle>;
+  on(event: "dialog", listener: (dialog: Dialog) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  once(event: "dialog", listener: (dialog: Dialog) => void): unknown;
+  off(event: "dialog", listener: (dialog: Dialog) => void): unknown;
+}
+
+export interface BrowserContext {
+  pages(): Page[];
+  newPage(): Promise<Page>;
+  close(): Promise<void>;
+  on(event: "page", listener: (page: Page) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+}
+
+export interface Chromium {
+  launchPersistentContext(userDataDir: string, options: object): Promise<BrowserContext>;
+}
