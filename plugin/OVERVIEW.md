@@ -36,3 +36,27 @@ Whatever the settings, agents can only open web pages (`http`, `https`, `data:` 
 - A blank tab you open yourself at the moment an agent opens one can be grouped with the agent's tabs.
 - Google usage statistics for Chrome DevTools MCP are switched off, and so is sending traced URLs to Google's Chrome UX Report.
 - If a second Paseo project gets the same name as an existing one, both are listed with their folder added, and they start out switched on or off per **Turn on for new projects**.
+
+## Agent Chrome
+
+A second, separate mode: a Chrome only agents use, with one profile and window per account, so websites can't tell it's automated. It doesn't touch your own Chrome or the mode above. Windows only, on one PC.
+
+- **What it is.** The installed Google Chrome, started by Patchright with settings measured against an untouched Chrome: no automation or debugging bar, `navigator.webdriver` false, nothing left in the page, real window focus. Mouse moves, clicks and the wheel are posted to the window as Windows messages along human paths (SigmaDrift's motor model: Fitts's-law timing, overshoot and correction, tremor, uneven report rate), which Chrome handles like a real mouse. Typing has a person's rhythm, with the odd typo put right in prose. Each account's window has its name in the title ("Agent Chrome - <account>") and its own colour, and several can run side by side.
+- **Accounts.** A local file, `%LOCALAPPDATA%\AgentChrome\accounts.json`, never in the repo (`plugin/agent-chrome.accounts.example.json` shows the shape). It names the one PC Agent Chrome runs on (`host`), each account and the projects that may use it (sidebar names, `*` wildcards), and the per-site tab limit. Without the file, or on any other PC, Agent Chrome is off. A project no account lists gets nothing. Edits apply to the next call.
+- **Signing in.** `plugin\scripts\agent-chrome-shortcuts.ps1` makes a Start menu shortcut per account that opens the profile as plain Chrome. Sign in there, and to 1Password from the Chrome Web Store, then close the window; agents can't open a profile while that window is open.
+- **What agents get.** An `agent_chrome` MCP server in projects an account lists: `list_accounts`, `use_account`, and tools shaped like the chrome ones (`new_page` takes an optional `account`), plus `scroll` and `autofill_login`.
+- **Rules agents work under.**
+  - Passwords are never typed; `autofill_login` has 1Password fill the login.
+  - A bot check stops input on that tab until you've solved it, and agents are told never to use a solving service.
+  - Pages settle after loading, reading takes time in proportion to the text, and actions have idle gaps between them.
+  - Screenshots show only what's on screen.
+  - Keep-to-own-tabs and ask-before-scripts apply; only web pages open.
+  - `evaluate_script` runs in an isolated world unless `mainWorld` is set; console tools explain they aren't available.
+- **The PC.** View it with Moonlight/Sunshine rather than Remote Desktop, keep a monitor or dummy plug attached and agent windows visible, update Chrome and Patchright together, and use the home connection with no VPN or proxy.
+- **Windows.** A minimised window is restored before acting, or the action is refused. The window is brought to the front before acting, which takes the focus on that desktop. Actions on one account run one at a time.
+- **Limits.**
+  - IP reputation and behaviour still count.
+  - Profiles on one PC share a device fingerprint, so sites can link the accounts to one computer.
+  - Coordinates were tested at 100% scaling on one monitor; the real mouse over an agent window mixes in.
+  - Untested: 1Password autofill on a signed-in 1Password, Fingerprint.com's full model, Akamai's sensor validation and long sessions.
+  - Nothing is invisible to every site.

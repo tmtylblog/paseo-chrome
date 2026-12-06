@@ -1,0 +1,193 @@
+/** window-helper.ps1, kept as a string so the plugin can write it out wherever it is loaded from. */
+export const WINDOW_HELPER_SCRIPT = String.raw`
+# Agent Chrome's Windows helper. Reads one JSON command per line on stdin and answers one JSON line
+# on stdout: { id, ok, result } or { id, ok: false, error }.
+#
+#   find     { title }            the visible top-level window with exactly this title: its handle,
+#                                 whether it's minimised, its DPI, and the screen position of its
+#                                 page area (Chrome's render widget), all in physical pixels
+#   restore  { hwnd }             un-minimise
+#   activate { hwnd }             bring to the front with keyboard focus
+#   keys     { hwnd, keys }       press a keyboard shortcut as real keyboard input (SendInput), only
+#                                 if the window is in front; keys are virtual-key codes, pressed in
+#                                 order and released in reverse. Browser and extension shortcuts
+#                                 (1Password's autofill) only answer real keyboard input.
+#   post     { hwnd, steps }      play mouse moves, buttons and wheel notches as window messages;
+#                                 steps are { at, op: move|down|up|wheel, x, y, delta } in screen
+#                                 pixels (every step has x and y) and ms from the start
+#
+# Mouse input goes in as posted window messages, not SendInput, so the real cursor doesn't move,
+# the window doesn't need to be in front, and Chrome handles it like a real mouse (coalesced,
+# predicted and frame-aligned events), which input sent over CDP isn't.
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AgentWin {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc p, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+  [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
+  [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+
+  static void Key(ushort vk, bool down) {
+    var i = new INPUT { type = 1 };
+    i.u.ki.wVk = vk; i.u.ki.wScan = (ushort)MapVirtualKey(vk, 0); i.u.ki.dwFlags = down ? 0u : 0x0002u;
+    SendInput(1, new[] { i }, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  /** Presses vks in order and releases them in reverse, with a person's timing. */
+  public static void Keys(IntPtr h, ushort[] vks) {
+    if (GetForegroundWindow() != h) throw new Exception("The window isn't in front, so the shortcut wasn't sent.");
+    var rnd = new Random();
+    foreach (var vk in vks) { Key(vk, true); System.Threading.Thread.Sleep(40 + rnd.Next(60)); }
+    for (int i = vks.Length - 1; i >= 0; i--) { System.Threading.Thread.Sleep(50 + rnd.Next(70)); Key(vks[i], false); }
+  }
+
+  public static void Init() { SetProcessDpiAwarenessContext((IntPtr)(-4)); timeBeginPeriod(1); }
+
+  public static IntPtr Find(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      if (!IsWindowVisible(h)) return true;
+      var s = new StringBuilder(512);
+      GetWindowText(h, s, 512);
+      if (s.ToString() == title) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  /** Screen position of the page area: the largest visible render widget inside the window. */
+  public static int[] ContentOrigin(IntPtr top) {
+    IntPtr best = IntPtr.Zero; long area = 0;
+    EnumChildWindows(top, (h, l) => {
+      var c = new StringBuilder(256);
+      GetClassName(h, c, 256);
+      if (c.ToString() == "Chrome_RenderWidgetHostHWND" && IsWindowVisible(h)) {
+        RECT r; GetClientRect(h, out r);
+        long a = (long)(r.r - r.l) * (r.b - r.t);
+        if (a > area) { area = a; best = h; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    if (best == IntPtr.Zero) return null;
+    var p = new POINT(); ClientToScreen(best, ref p);
+    return new[] { p.x, p.y };
+  }
+
+  public static bool Activate(IntPtr h) {
+    uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero), me = GetCurrentThreadId();
+    AttachThreadInput(fg, me, true);
+    BringWindowToTop(h);
+    bool ok = SetForegroundWindow(h);
+    AttachThreadInput(fg, me, false);
+    return ok;
+  }
+
+  static IntPtr ClientPoint(IntPtr h, int x, int y) {
+    var p = new POINT { x = x, y = y }; ScreenToClient(h, ref p);
+    return (IntPtr)(((p.y & 0xffff) << 16) | (p.x & 0xffff));
+  }
+
+  /** ops: 0 move, 1 left down, 2 left up, 3 wheel. */
+  public static int Play(IntPtr h, double[] at, int[] op, int[] x, int[] y, int[] delta) {
+    var sw = Stopwatch.StartNew();
+    int buttons = 0;
+    for (int i = 0; i < at.Length; i++) {
+      while (sw.Elapsed.TotalMilliseconds < at[i]) { if (at[i] - sw.Elapsed.TotalMilliseconds > 2) System.Threading.Thread.Sleep(1); }
+      IntPtr point = ClientPoint(h, x[i], y[i]);
+      switch (op[i]) {
+        case 0: PostMessage(h, 0x0200, (IntPtr)buttons, point); break;
+        case 1: buttons = 1; PostMessage(h, 0x0201, (IntPtr)1, point); break;
+        case 2: buttons = 0; PostMessage(h, 0x0202, IntPtr.Zero, point); break;
+        // WM_MOUSEWHEEL: delta in the high word of wParam, screen coordinates in lParam.
+        case 3: PostMessage(h, 0x020A, (IntPtr)((delta[i] << 16) | buttons), (IntPtr)(((y[i] & 0xffff) << 16) | (x[i] & 0xffff))); break;
+      }
+    }
+    return at.Length;
+  }
+}
+'@
+[AgentWin]::Init()
+
+function Reply($id, $ok, $value) {
+  $obj = if ($ok) { @{ id = $id; ok = $true; result = $value } } else { @{ id = $id; ok = $false; error = "$value" } }
+  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 6))
+  [Console]::Out.Flush()
+}
+
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if (-not $line.Trim()) { continue }
+  $id = $null
+  try {
+    $cmd = $line | ConvertFrom-Json
+    $id = $cmd.id
+    switch ($cmd.cmd) {
+      'find' {
+        $h = [AgentWin]::Find([string]$cmd.title)
+        if ($h -eq [IntPtr]::Zero) { Reply $id $true $null; break }
+        $origin = [AgentWin]::ContentOrigin($h)
+        Reply $id $true @{ hwnd = [int64]$h; minimized = [AgentWin]::IsIconic($h); dpi = [int][AgentWin]::GetDpiForWindow($h); origin = $origin }
+      }
+      'restore' {
+        $h = [IntPtr][int64]$cmd.hwnd
+        [AgentWin]::ShowWindow($h, 9) | Out-Null
+        Start-Sleep -Milliseconds 300
+        Reply $id $true @{ minimized = [AgentWin]::IsIconic($h) }
+      }
+      'keys' {
+        [AgentWin]::Keys([IntPtr][int64]$cmd.hwnd, [uint16[]]@($cmd.keys))
+        Reply $id $true @{ sent = $true }
+      }
+      'activate' { Reply $id $true @{ activated = [AgentWin]::Activate([IntPtr][int64]$cmd.hwnd) } }
+      'post' {
+        $h = [IntPtr][int64]$cmd.hwnd
+        if (-not [AgentWin]::IsWindow($h)) { throw 'The window has closed.' }
+        if ([AgentWin]::IsIconic($h)) { throw 'The window is minimised.' }
+        $steps = @($cmd.steps)
+        $ops = @{ move = 0; down = 1; up = 2; wheel = 3 }
+        $at = [double[]]($steps | ForEach-Object { [double]$_.at })
+        $op = [int[]]($steps | ForEach-Object { $ops[[string]$_.op] })
+        $x = [int[]]($steps | ForEach-Object { [int]$_.x })
+        $y = [int[]]($steps | ForEach-Object { [int]$_.y })
+        $d = [int[]]($steps | ForEach-Object { [int]$_.delta })
+        Reply $id $true @{ played = [AgentWin]::Play($h, $at, $op, $x, $y, $d) }
+      }
+      default { throw "Unknown command '$($cmd.cmd)'" }
+    }
+  } catch {
+    Reply $id $false $_.Exception.Message
+  }
+}
+`;

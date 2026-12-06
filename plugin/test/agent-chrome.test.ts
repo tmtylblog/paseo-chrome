@@ -1,0 +1,560 @@
+// Agent Chrome: account rules, input plans and window handling, then the tools against a throwaway
+// headless Google Chrome driven by Patchright (never an account profile). Run with `npm test`.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { AGENT_CHROME_SERVER_NAME, RISKY_TOOLS, withAgentChrome } from "../server/agent-config";
+import { AccountsStore, parseAccounts, parseConfig, projectMatches } from "../server/agent-chrome/accounts";
+import { AccountBrowsers } from "../server/agent-chrome/browsers";
+import { createAgentChromeHandler } from "../server/agent-chrome/handler";
+import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
+import { HumanInput } from "../server/agent-chrome/input";
+import { launchOptions, windowTitle } from "../server/agent-chrome/launch";
+import { Pacing, siteOf } from "../server/agent-chrome/pacing";
+import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
+import { PowerShellWindows, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
+import type { JsonRpcMessage } from "../server/chrome-bridge";
+import { AGENT_CHROME_PATH, PROJECT_HEADER, startMcpEndpoint } from "../server/http-endpoint";
+import { SettingsStore } from "../server/settings";
+
+/** A seeded random source, so plan tests don't flake. */
+function seeded(seed = 42) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 2 ** 32;
+  };
+}
+
+describe("Agent Chrome accounts", () => {
+  function withHome(fn: (home: string) => void) {
+    const home = mkdtempSync(join(tmpdir(), "agent-chrome-accounts-"));
+    const previous = process.env.AGENT_CHROME_HOME;
+    process.env.AGENT_CHROME_HOME = home;
+    try {
+      fn(home);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_CHROME_HOME;
+      else process.env.AGENT_CHROME_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+  const write = (store: AccountsStore, config: unknown) => {
+    writeFileSync(store.file, typeof config === "string" ? config : JSON.stringify(config));
+    utimesSync(store.file, new Date(), new Date(Date.now() + Math.random() * 100000));
+  };
+
+  it("are off without the local accounts file, which the plugin never writes", () =>
+    withHome((home) => {
+      const store = new AccountsStore(() => {}, "PC-A");
+      assert.deepEqual(store.forProject("Anything"), []);
+      assert.match(store.unavailable() ?? "", /no accounts file/);
+      assert.equal(store.file, join(home, "accounts.json"));
+    }));
+
+  it("are off, saying where Agent Chrome runs, on any PC but the host the file names", () =>
+    withHome(() => {
+      const store = new AccountsStore(() => {}, "LAPTOP");
+      write(store, { host: "AGENT-PC", accounts: [{ name: "a", projects: ["*"] }] });
+      assert.deepEqual(store.forProject("Anything"), []);
+      assert.match(store.unavailable() ?? "", /runs on AGENT-PC, not on this PC \(LAPTOP\)/);
+    }));
+
+  it("give each project the accounts that list it, on the host, and pick up edits without a restart", () =>
+    withHome(() => {
+      const store = new AccountsStore(() => {}, "agent-pc");
+      write(store, { host: "AGENT-PC", accounts: [{ name: "one", projects: ["Work App", "Work App *"] }, { name: "two", projects: ["Work App"] }] });
+      assert.equal(store.unavailable(), null);
+      assert.deepEqual(store.forProject("Work App").map((a) => a.name), ["one", "two"]);
+      assert.deepEqual(store.forProject("work app 2").map((a) => a.name), ["one"]);
+      assert.deepEqual(store.forProject("Other"), [], "projects no list names get nothing");
+      assert.equal(store.maxTabsPerSite(), 3);
+      write(store, { host: "AGENT-PC", maxTabsPerSite: 5, accounts: [{ name: "only", projects: ["Other"] }] });
+      assert.deepEqual(store.forProject("Other").map((a) => a.name), ["only"]);
+      assert.equal(store.maxTabsPerSite(), 5);
+    }));
+
+  it("give every project nothing, with a reason, when the file is broken", () =>
+    withHome(() => {
+      const store = new AccountsStore(() => {}, "AGENT-PC");
+      write(store, "{ not json");
+      assert.deepEqual(store.forProject("Work App"), []);
+      assert.ok(store.unavailable());
+    }));
+
+  it("match project names with * wildcards, ignoring case", () => {
+    assert.equal(projectMatches("Work App 6", ["WORK APP *"]), true);
+    assert.equal(projectMatches("anything", ["*"]), true);
+    assert.equal(projectMatches("a.b", ["a*b"]), true);
+    assert.equal(projectMatches("axb", ["a.b"]), false, "dots are literal");
+    assert.equal(projectMatches("WorkApp", ["Work App *"]), false, "a pattern doesn't match more than it says");
+  });
+
+  it("refuse a missing host, unsafe names, duplicates and bad colours", () => {
+    assert.throws(() => parseConfig({ accounts: [] }), /host/);
+    assert.throws(() => parseConfig({ host: "X", maxTabsPerSite: 0, accounts: [] }), /maxTabsPerSite/);
+    assert.throws(() => parseAccounts([{ name: "../evil" }]), /lowercase/);
+    assert.throws(() => parseAccounts([{ name: "a" }, { name: "a" }]), /twice/);
+    assert.throws(() => parseAccounts([{ name: "a", color: "red" }]), /color/);
+    assert.deepEqual(parseAccounts([{ name: "a" }])[0].projects, [], "no list means no projects");
+  });
+
+  it("ship only a placeholder example in the repo", () => {
+    const example = JSON.parse(readFileSync(join(__dirname, "..", "agent-chrome.accounts.example.json"), "utf8"));
+    const config = parseConfig(example);
+    assert.equal(config.host, "MY-AGENT-PC");
+    assert.deepEqual(config.accounts.map((a) => a.name), ["work-alice", "work-bob", "personal"]);
+  });
+});
+
+describe("Agent Chrome launch settings", () => {
+  it("are the ones the spike measured: real Chrome, sandbox on, no focus emulation, no faked colour scheme", () => {
+    const options = launchOptions({ name: "x", color: "#000000", projects: [] });
+    assert.equal(options.channel, "chrome");
+    assert.equal(options.headless, false);
+    assert.equal(options.viewport, null);
+    assert.equal(options.chromiumSandbox, true);
+    assert.equal(options.colorScheme, null);
+    assert.equal(options.focusControl, true);
+    assert.ok(options.args?.includes("--test-type"));
+    assert.ok(options.args?.includes(`--window-name=${windowTitle("x")}`));
+    assert.ok(!(options.ignoreDefaultArgs as string[]).includes("--disable-sync"), "Chrome sync stays off");
+    assert.ok((options.ignoreDefaultArgs as string[]).includes("--disable-field-trial-config"));
+  });
+});
+
+describe("human input plans", () => {
+  it("move along a path that ends exactly on the target, in whole pixels, at a mouse's report rate", () => {
+    for (let seed = 1; seed < 30; seed++) {
+      const plan = movePlan({ x: 100, y: 500 }, { x: 900, y: 140 }, { random: seeded(seed) });
+      const last = plan[plan.length - 1];
+      assert.deepEqual({ x: last.x, y: last.y }, { x: 900, y: 140 });
+      assert.ok(plan.every((p) => Number.isInteger(p.x) && Number.isInteger(p.y)));
+      for (let i = 1; i < plan.length; i++) {
+        assert.ok(plan[i].at > plan[i - 1].at, "time only moves forward");
+        assert.ok(plan[i].x !== plan[i - 1].x || plan[i].y !== plan[i - 1].y, "no zero-length moves");
+      }
+      assert.ok(last.at > 120 && last.at < 3000, `took ${last.at} ms`);
+    }
+  });
+
+  it("type with Shift for capitals and every key released", () => {
+    const plan = typePlan("Hi there, OK?", { random: seeded() });
+    const downs = plan.filter((s) => s.down).map((s) => s.key);
+    const ups = plan.filter((s) => !s.down).map((s) => s.key);
+    assert.deepEqual([...downs].sort(), [...ups].sort());
+    assert.equal(downs.filter((k) => k === "Shift").length, 4, "H, O, K and ? need Shift");
+    assert.deepEqual(downs.filter((k) => k !== "Shift").join(""), "Hi there, OK?");
+    for (let i = 1; i < plan.length; i++) assert.ok(plan[i].at >= plan[i - 1].at);
+    const holds = plan.filter((s) => s.down && s.key !== "Shift").map((s) => plan.find((u) => !u.down && u.key === s.key && u.at > s.at)!.at - s.at);
+    assert.ok(holds.every((h) => h >= 35 && h <= 220), "keys are held like a person's");
+  });
+
+  it("make the odd typo and put it right, so the text that lands is exact", () => {
+    const text = "the quick brown fox jumps over the lazy dog and runs into the forest near the river bank";
+    let sawTypo = false;
+    for (let seed = 1; seed < 40; seed++) {
+      const plan = typePlan(text, { typos: true, random: seeded(seed) });
+      // Replay the key presses as an editor would.
+      let typed = "";
+      for (const step of plan.filter((s) => s.down && s.key !== "Shift")) {
+        if (step.key === "Backspace") {
+          typed = typed.slice(0, -1);
+          sawTypo = true;
+        } else typed += step.key === "Enter" ? "\n" : step.key;
+      }
+      assert.equal(typed, text);
+    }
+    assert.ok(sawTypo, "typos happen now and then");
+    assert.ok(!typePlan(text, { random: seeded() }).some((s) => s.key === "Backspace"), "no typos unless asked");
+  });
+
+  it("take human time to reach a target, slower for small and far ones", () => {
+    const median = (d: number, w: number) => {
+      const times = Array.from({ length: 101 }, (_, i) => movePlan({ x: 0, y: 0 }, { x: d, y: 0 }, { targetSize: w, random: seeded(i + 1) })).map((p) => p[p.length - 1].at);
+      return times.sort((a, b) => a - b)[50];
+    };
+    const far = median(630, 20);
+    assert.ok(far > 750 && far < 1300, `630 px to a 20 px target took ${far} ms`);
+    assert.ok(median(120, 60) < far, "nearer, bigger targets are quicker");
+  });
+
+  it("scroll in wheel notches, down as negative deltas", () => {
+    assert.equal(wheelPlan(1200, seeded()).length, 12);
+    assert.ok(wheelPlan(1200, seeded()).every((s) => s.delta === -120));
+    assert.ok(wheelPlan(-300, seeded()).every((s) => s.delta === 120));
+  });
+});
+
+describe("sites, for the per-site tab limit", () => {
+  it("group a site's subdomains, and country domains by their last three labels", () => {
+    assert.equal(siteOf("https://www.example.com/x"), "example.com");
+    assert.equal(siteOf("https://mail.example.com/"), "example.com");
+    assert.equal(siteOf("https://shop.example.co.uk/"), "example.co.uk");
+    assert.equal(siteOf("http://127.0.0.1:8080/"), "127.0.0.1");
+    assert.equal(siteOf("about:blank"), null);
+  });
+});
+
+describe("Agent Chrome windows", () => {
+  function fakeWindows(state: Partial<WindowInfo> | null, restores = true) {
+    const calls: string[] = [];
+    let info: WindowInfo | null = state ? { hwnd: 7, minimized: false, dpi: 96, origin: [10, 90], ...state } : null;
+    const control: WindowControl = {
+      async find() {
+        calls.push("find");
+        return info && { ...info };
+      },
+      async restore() {
+        calls.push("restore");
+        if (restores && info) info = { ...info, minimized: false };
+        return { minimized: info?.minimized ?? true };
+      },
+      async activate() {
+        calls.push("activate");
+      },
+      async post() {
+        calls.push("post");
+      },
+      async keys() {
+        calls.push("keys");
+      },
+      stop() {},
+    };
+    return { control, calls };
+  }
+
+  it("are restored when minimised before anything is done in them", async () => {
+    const { control, calls } = fakeWindows({ minimized: true });
+    const info = await readyWindow(control, "Agent Chrome - x");
+    assert.equal(info.minimized, false);
+    assert.deepEqual(calls, ["find", "restore", "find", "activate"]);
+  });
+
+  it("refuse input when a minimised window won't restore", async () => {
+    const { control, calls } = fakeWindows({ minimized: true }, false);
+    await assert.rejects(readyWindow(control, "Agent Chrome - x"), /minimised and wouldn't restore/);
+    assert.ok(!calls.includes("activate"));
+  });
+
+  it("say so when the window has been closed", async () => {
+    const { control } = fakeWindows(null);
+    await assert.rejects(readyWindow(control, "Agent Chrome - x"), /isn't open/);
+  });
+
+  it("are found by the real Windows helper", { skip: process.platform !== "win32" }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-chrome-helper-"));
+    const windows = new PowerShellWindows(dir);
+    try {
+      assert.equal(await windows.find("Agent Chrome - no such window " + Date.now()), null);
+    } finally {
+      windows.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("agents in projects an account lists", () => {
+  const base = { provider: "claude", cwd: "C:\\x", systemPrompt: "Be helpful." } as unknown as Parameters<typeof withAgentChrome>[0];
+  const options = { url: "http://127.0.0.1:1/agent-chrome/mcp", token: "t", project: "Work App 3", accounts: ["work-alice", "work-bob"], toolNames: AGENT_CHROME_TOOL_NAMES };
+
+  it("get the agent_chrome server, guidance naming their accounts, and preapproved tools", () => {
+    const config = withAgentChrome(base, { ...options, preapprove: true, askBeforeRiskyTools: true });
+    const server = config.mcpServers?.[AGENT_CHROME_SERVER_NAME] as { url: string; headers: Record<string, string> };
+    assert.equal(server.url, options.url);
+    assert.equal(server.headers[PROJECT_HEADER], encodeURIComponent("Work App 3"));
+    assert.match(String(config.systemPrompt), /Be helpful\.[\s\S]*work-alice, work-bob/);
+    assert.match(String(config.systemPrompt), /Never type a password/);
+    assert.match(String(config.systemPrompt), /never use a CAPTCHA-solving service/);
+    const preapproved = config.toolPolicy?.preapproved?.map((p) => (p as { tool: string }).tool) ?? [];
+    assert.ok(preapproved.includes("click"));
+    for (const risky of RISKY_TOOLS) assert.ok(!preapproved.includes(risky), `${risky} asks first`);
+  });
+
+  it("get scripts and uploads preapproved too when the user doesn't want to be asked", () => {
+    const config = withAgentChrome(base, { ...options, preapprove: true, askBeforeRiskyTools: false });
+    const preapproved = config.toolPolicy?.preapproved?.map((p) => (p as { tool: string }).tool) ?? [];
+    for (const risky of RISKY_TOOLS) assert.ok(preapproved.includes(risky));
+  });
+});
+
+describe("Agent Chrome tools (headless)", () => {
+  let home: string;
+  let browsers: AccountBrowsers;
+  let settings: SettingsStore;
+  let accounts: AccountsStore;
+  let handle: ReturnType<typeof createAgentChromeHandler>;
+  let site: ReturnType<typeof createServer>;
+  let siteUrl: string;
+  let nextId = 1;
+
+  before(async () => {
+    home = mkdtempSync(join(tmpdir(), "agent-chrome-tools-"));
+    process.env.AGENT_CHROME_HOME = home;
+    accounts = new AccountsStore();
+    writeAccounts(20);
+    settings = new SettingsStore(home);
+    settings.update({ restrictToOwnTabs: true });
+    const { chromium } = await import("patchright");
+    browsers = new AccountBrowsers((dir, options) => chromium.launchPersistentContext(dir, options), () => {}, true);
+    // Pacing at scale 0: the waits are worked out but not waited for.
+    handle = createAgentChromeHandler(new AgentChromeTools({ accounts, browsers, input: new HumanInput(null, seeded()), settings, pacing: new Pacing(seeded(), 0) }));
+    site = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://x");
+      response.writeHead(200, { "Content-Type": "text/html", ...(url.pathname === "/set" ? { "Set-Cookie": `who=${url.searchParams.get("who")}; Path=/` } : {}) });
+      const pages: Record<string, string> = {
+        "/form": `<title>form</title><button onclick="this.textContent='clicked'">Press</button><input aria-label="Name"><select aria-label="Pick"><option>one</option><option>two</option></select>`,
+        "/alert": `<title>alert</title><button onclick="alert('hello')">Alert</button>`,
+        "/opener": `<title>opener</title><a href="/popup-target" target="_blank">Open popup</a>`,
+        "/login": `<title>login</title><input aria-label="Email" autocomplete="username"><input aria-label="Password" type="password"><textarea aria-label="Notes"></textarea>`,
+        "/turnstile": `<title>Just a moment...</title><p>Checking your browser</p><button>Continue</button>`,
+        "/cookie": `<title>cookie</title><p id="c"></p><script>document.getElementById("c").textContent = "cookie:" + document.cookie</script>`,
+      };
+      response.end(pages[url.pathname] ?? `<title>home</title>home`);
+    });
+    await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+    siteUrl = `http://127.0.0.1:${(site.address() as AddressInfo).port}`;
+  });
+
+  after(async () => {
+    await browsers?.closeAll();
+    site?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function writeAccounts(maxTabsPerSite: number) {
+    writeFileSync(
+      join(home, "accounts.json"),
+      JSON.stringify({
+        host: hostname(),
+        maxTabsPerSite,
+        accounts: [
+          { name: "alpha", projects: ["Project A", "Project B"] },
+          { name: "beta", projects: ["Project A"] },
+        ],
+      }),
+    );
+    utimesSync(join(home, "accounts.json"), new Date(), new Date(Date.now() + Math.random() * 100000));
+  }
+
+  async function call(project: string, name: string, args: Record<string, unknown> = {}) {
+    const reply = (await handle({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, project)) as JsonRpcMessage;
+    const result = reply.result as { content: { type: string; text?: string }[]; isError?: boolean };
+    return { text: result.content.map((c) => c.text ?? `[${c.type}]`).join("\n"), isError: Boolean(result.isError), content: result.content };
+  }
+
+  async function open(project: string, path: string, account: string): Promise<number> {
+    const { text, isError } = await call(project, "new_page", { url: siteUrl + path, account });
+    assert.equal(isError, false, text);
+    return Number(/Opened tab (\d+)/.exec(text)![1]);
+  }
+
+  const refOf = (snapshot: string, pattern: RegExp) => snapshot.split("\n").find((line) => pattern.test(line))?.match(/\[ref=(e\d+)\]/)?.[1];
+
+  it("only offer a project the accounts that list it", async () => {
+    const none = await call("Project C", "list_accounts");
+    assert.equal(none.isError, true);
+    assert.match(none.text, /No Agent Chrome account lists the "Project C" project/);
+    const b = await call("Project B", "list_accounts");
+    assert.match(b.text, /alpha/);
+    assert.doesNotMatch(b.text, /beta/);
+    const refused = await call("Project B", "use_account", { account: "beta" });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /can't use an account called "beta"/);
+  });
+
+  it("need an account when a project has several and none is current", async () => {
+    const { text, isError } = await call("Project A", "new_page", { url: siteUrl + "/" });
+    assert.equal(isError, true);
+    assert.match(text, /Pick an account/);
+  });
+
+  it("read and act on pages through snapshot refs", async () => {
+    const pageId = await open("Project A", "/form", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    assert.match(snapshot, /button "Press" \[ref=e\d+\]/);
+    const clicked = await call("Project A", "click", { pageId, uid: refOf(snapshot, /button "Press"/) });
+    assert.equal(clicked.isError, false, clicked.text);
+    const filled = await call("Project A", "fill", { pageId, uid: refOf(snapshot, /textbox "Name"/), value: "Ada Lovelace" });
+    assert.equal(filled.isError, false, filled.text);
+    await call("Project A", "fill", { pageId, uid: refOf(snapshot, /combobox "Pick"/), value: "two" });
+    const read = await call("Project A", "evaluate_script", {
+      pageId,
+      function: "() => [document.querySelector('button').textContent, document.querySelector('input').value, document.querySelector('select').value]",
+    });
+    assert.match(read.text, /"clicked",\s*"Ada Lovelace",\s*"two"/);
+    const withElement = await call("Project A", "evaluate_script", { pageId, function: "(el) => el.tagName", args: [refOf(snapshot, /textbox/)] });
+    assert.match(withElement.text, /"INPUT"/);
+    const notFunction = await call("Project A", "evaluate_script", { pageId, function: "42" });
+    assert.equal(notFunction.isError, true);
+    assert.match(notFunction.text, /^Pass a function/);
+    const shot = await call("Project A", "take_screenshot", { pageId });
+    assert.equal(shot.content[0].type, "image");
+  });
+
+  it("keep projects to their own tabs on a shared account", async () => {
+    const mine = await open("Project B", "/", "alpha");
+    const listed = await call("Project A", "list_pages");
+    assert.doesNotMatch(listed.text, new RegExp(`^${mine} `, "m"));
+    assert.match(listed.text, /hidden/);
+    const refused = await call("Project A", "take_snapshot", { pageId: mine });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /isn't one this project can use/);
+    settings.update({ restrictToOwnTabs: false });
+    try {
+      assert.equal((await call("Project A", "take_snapshot", { pageId: mine })).isError, false);
+    } finally {
+      settings.update({ restrictToOwnTabs: true });
+    }
+  });
+
+  it("give a project the popups its tabs open", async () => {
+    const pageId = await open("Project A", "/opener", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    await call("Project A", "click", { pageId, uid: refOf(snapshot, /link "Open popup"/) });
+    let listed = "";
+    for (let i = 0; i < 40 && !/popup-target/.test(listed); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      listed = (await call("Project A", "list_pages")).text;
+    }
+    assert.match(listed, /^\d+ \[alpha\]: .*popup-target/m);
+    assert.doesNotMatch((await call("Project B", "list_pages")).text, /popup-target/);
+  });
+
+  it("never reach a tab in an account the project isn't listed for, whatever the tab setting", async () => {
+    const betaTab = await open("Project A", "/", "beta");
+    settings.update({ restrictToOwnTabs: false });
+    try {
+      assert.equal((await call("Project B", "take_snapshot", { pageId: betaTab })).isError, true);
+    } finally {
+      settings.update({ restrictToOwnTabs: true });
+    }
+  });
+
+  it("keep each account's logins apart: separate profiles, separate cookies", async () => {
+    await open("Project A", "/set?who=alpha", "alpha");
+    await open("Project A", "/set?who=beta", "beta");
+    const alpha = await open("Project A", "/cookie", "alpha");
+    const beta = await open("Project A", "/cookie", "beta");
+    assert.match((await call("Project A", "take_snapshot", { pageId: alpha })).text, /cookie:who=alpha/);
+    assert.match((await call("Project A", "take_snapshot", { pageId: beta })).text, /cookie:who=beta/);
+  });
+
+  it("hold a dialog until handle_dialog answers it", async () => {
+    const pageId = await open("Project A", "/alert", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    const clicked = await call("Project A", "click", { pageId, uid: refOf(snapshot, /button "Alert"/) });
+    assert.match(clicked.text, /opened an alert dialog: "hello"\. Answer it with handle_dialog/);
+    const blocked = await call("Project A", "take_snapshot", { pageId });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /an alert dialog: "hello"/);
+    assert.equal((await call("Project A", "handle_dialog", { pageId, action: "accept" })).isError, false);
+    assert.equal((await call("Project A", "take_snapshot", { pageId })).isError, false);
+  });
+
+  it("never type passwords, and send sign-ins to 1Password", async () => {
+    const pageId = await open("Project A", "/login", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    const password = refOf(snapshot, /textbox "Password"/);
+    const filled = await call("Project A", "fill", { pageId, uid: password, value: "hunter2" });
+    assert.equal(filled.isError, true);
+    assert.match(filled.text, /never type passwords\. Use autofill_login/i);
+    await call("Project A", "click", { pageId, uid: password });
+    const typed = await call("Project A", "type_text", { pageId, text: "hunter2" });
+    assert.equal(typed.isError, true);
+    assert.match(typed.text, /never type passwords/i);
+    const read = await call("Project A", "evaluate_script", { pageId, function: "() => document.querySelector('[type=password]').value" });
+    assert.match(read.text, /""/, "nothing reached the field");
+    // autofill_login presses 1Password's shortcut as real keyboard input, which needs the window.
+    const autofill = await call("Project A", "autofill_login", { pageId, uid: refOf(snapshot, /textbox "Email"/) });
+    assert.equal(autofill.isError, true);
+    assert.match(autofill.text, /needs Agent Chrome's own window/);
+  });
+
+  it("type prose with typos put right, and emails and the exact option exactly", async () => {
+    const pageId = await open("Project A", "/login", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    const prose = "Thanks for the quick reply, that works well for me and the whole team";
+    await call("Project A", "fill", { pageId, uid: refOf(snapshot, /textbox "Notes"/), value: prose });
+    await call("Project A", "fill", { pageId, uid: refOf(snapshot, /textbox "Email"/), value: "someone@example.com" });
+    const read = await call("Project A", "evaluate_script", { pageId, function: "() => [document.querySelector('textarea').value, document.querySelector('[autocomplete=username]').value]" });
+    assert.ok(read.text.includes(JSON.stringify(prose)), read.text);
+    assert.ok(read.text.includes('"someone@example.com"'), read.text);
+  });
+
+  it("limit how many tabs an account has open on one site", async () => {
+    writeAccounts(1);
+    try {
+      const { isError, text } = await call("Project A", "new_page", { url: siteUrl + "/", account: "alpha" });
+      assert.equal(isError, true);
+      assert.match(text, /alpha already has \d+ tabs open on 127\.0\.0\.1, the most allowed/);
+    } finally {
+      writeAccounts(20);
+    }
+  });
+
+  it("stop at a bot check and tell the agent to ask the user", async () => {
+    const { text } = await call("Project A", "new_page", { url: siteUrl + "/turnstile", account: "alpha" });
+    assert.match(text, /showing a bot check/);
+    assert.match(text, /never use a CAPTCHA-solving service/);
+    const pageId = Number(/Opened tab (\d+)/.exec(text)![1]);
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    const clicked = await call("Project A", "click", { pageId, uid: refOf(snapshot, /button "Continue"/) });
+    assert.equal(clicked.isError, true);
+    assert.match(clicked.text, /ask the user to solve it themselves in the "Agent Chrome - alpha" window/);
+  });
+
+  it("take screenshots of what's visible only", async () => {
+    const screenshot = AGENT_CHROME_TOOLS.find((tool) => tool.name === "take_screenshot")!;
+    assert.ok(!("fullPage" in screenshot.inputSchema.properties));
+    const pageId = await open("Project A", "/form", "alpha");
+    const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
+    const element = await call("Project A", "take_screenshot", { pageId, uid: refOf(snapshot, /button "Press"/) });
+    assert.equal(element.content[0].type, "image");
+  });
+
+  it("explain that console messages aren't available", async () => {
+    const pageId = await open("Project A", "/", "alpha");
+    const { text, isError } = await call("Project A", "list_console_messages", { pageId });
+    assert.equal(isError, true);
+    assert.match(text, /Console messages aren't available in Agent Chrome/);
+  });
+
+  it("only open web pages", async () => {
+    for (const url of ["file:///C:/Windows/win.ini", "chrome://settings", "javascript:alert(1)", "view-source:https://example.com"]) {
+      const { isError, text } = await call("Project A", "new_page", { url, account: "alpha" });
+      assert.equal(isError, true, url);
+      assert.match(text, /only open web pages/);
+    }
+  });
+
+  it("are served at /agent-chrome/mcp with the token and the project header", async () => {
+    const endpoint = await startMcpEndpoint({
+      port: 0,
+      token: "tok",
+      handle: async () => null,
+      agentChrome: handle,
+      claimTabGroup: () => null,
+      getSettings: () => settings.get(),
+      updateSettings: (patch) => settings.update(patch),
+      log: () => {},
+    });
+    try {
+      const url = endpoint.url.replace(/\/mcp$/, AGENT_CHROME_PATH);
+      const post = (body: unknown, headers: Record<string, string> = {}) =>
+        fetch(url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer tok", [PROJECT_HEADER]: encodeURIComponent("Project B"), ...headers }, body: JSON.stringify(body) });
+      const list = (await (await post({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json()) as { result: { tools: { name: string }[] } };
+      assert.deepEqual(list.result.tools.map((t) => t.name), AGENT_CHROME_TOOL_NAMES);
+      const accounts = (await (await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_accounts", arguments: {} } })).json()) as { result: { content: { text: string }[] } };
+      assert.match(accounts.result.content[0].text, /alpha/);
+      assert.equal((await post({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { Authorization: "Bearer wrong" })).status, 401);
+      assert.equal((await post({ jsonrpc: "2.0", id: 4, method: "tools/list" }, { Origin: "https://evil.example" })).status, 403);
+    } finally {
+      endpoint.close();
+    }
+  });
+});

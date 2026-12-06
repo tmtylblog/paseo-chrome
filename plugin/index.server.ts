@@ -1,9 +1,17 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { CHROME_MCP_SERVER_NAME, withRealChrome } from "./server/agent-config";
+import { AGENT_CHROME_SERVER_NAME, CHROME_MCP_SERVER_NAME, withAgentChrome, withRealChrome } from "./server/agent-config";
+import { AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
+import { AccountBrowsers } from "./server/agent-chrome/browsers";
+import { createAgentChromeHandler } from "./server/agent-chrome/handler";
+import { HumanInput } from "./server/agent-chrome/input";
+import { seedProfile } from "./server/agent-chrome/launch";
+import { Pacing } from "./server/agent-chrome/pacing";
+import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
+import { PowerShellWindows } from "./server/agent-chrome/windows";
 import { ChromeBridge } from "./server/chrome-bridge";
 import { chromeMcpCommand } from "./server/chrome-mcp";
 import { createHandler } from "./server/handler";
-import { startMcpEndpoint, type McpEndpoint } from "./server/http-endpoint";
+import { AGENT_CHROME_PATH, startMcpEndpoint, type McpEndpoint } from "./server/http-endpoint";
 import { paseoHome, readOrCreateToken, supportsToolPreapproval } from "./server/paseo-home";
 import { projectNameFor } from "./server/project-name";
 import { SettingsStore } from "./server/settings";
@@ -30,11 +38,30 @@ export default function contribute(server: PluginServerContext) {
   const settings = new SettingsStore(home);
   const handle = createHandler({ bridge, settings, ownership, tabGroups });
 
+  // Agent Chrome: a separate Chrome only agents use, one profile and window per account.
+  // Off unless this PC has the local accounts file and is the host it names.
+  const accounts = new AccountsStore(log);
+  const windows = process.platform === "win32" ? new PowerShellWindows(agentChromeHome(), log) : null;
+  const browsers = new AccountBrowsers(async (dir, options) => (await import("patchright")).chromium.launchPersistentContext(dir, options), log);
+  const agentChrome = createAgentChromeHandler(new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows), settings, pacing: new Pacing() }));
+  if (process.platform === "win32") {
+    // Give each account's profile its name and colour now, so it looks right even if the user opens
+    // it from its shortcut to sign in before any agent has used it.
+    for (const account of accounts.all()) {
+      try {
+        seedProfile(profileDir(account.name), account);
+      } catch (error) {
+        log(`Couldn't prepare the ${account.name} Agent Chrome profile: ${String(error)}`);
+      }
+    }
+  }
+
   let endpoint: McpEndpoint | null = null;
   const endpointReady = startMcpEndpoint({
     port: ENDPOINT_PORT,
     token,
     handle,
+    agentChrome,
     claimTabGroup: () => tabGroups.claim(),
     getSettings: () => settings.get(),
     updateSettings: (patch) => {
@@ -54,48 +81,90 @@ export default function contribute(server: PluginServerContext) {
 
   const removeHook = server.before("agent.create", async ({ request }, { paseo }) => {
     const { config } = request;
-    if (config.internal || config.mcpServers?.[CHROME_MCP_SERVER_NAME]) {
+    if (config.internal || config.mcpServers?.[CHROME_MCP_SERVER_NAME] || config.mcpServers?.[AGENT_CHROME_SERVER_NAME]) {
       return request;
     }
 
+    let project: string;
     try {
-      const project = await projectNameFor(config.cwd, paseo);
-      settings.remember(project);
-      if (!settings.isProjectEnabled(project)) {
-        log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
-        return request;
-      }
-      const { url } = await endpointReady;
-      const session = await withTimeout(bridge.ensureStarted(), STARTUP_WAIT_MS);
-      bridge.connectToChrome();
-      const preapprove = session !== null && supportsToolPreapproval(config.provider, home);
-      const { askBeforeRiskyTools } = settings.get();
-      log(
-        `Adding Chrome tools to ${config.provider} agent in ${project}` +
-          (preapprove ? ` (preapproved${askBeforeRiskyTools ? ", asks before scripts and uploads" : ""})` : ""),
-      );
-      return {
-        ...request,
-        config: withRealChrome(config, {
-          url,
-          token,
-          project,
-          toolNames: session?.toolNames ?? [],
-          preapprove,
-          askBeforeRiskyTools,
-        }),
-      };
+      project = await projectNameFor(config.cwd, paseo);
+    } catch (error) {
+      log(`Skipping browser tools for ${config.provider} agent: ${String(error)}`);
+      return request;
+    }
+    let next = request;
+    try {
+      next = await addRealChrome(next, project);
     } catch (error) {
       // Never block agent creation on the browser.
       log(`Skipping Chrome tools for ${config.provider} agent: ${String(error)}`);
+    }
+    try {
+      next = await addAgentChrome(next, project);
+    } catch (error) {
+      log(`Skipping Agent Chrome tools for ${config.provider} agent: ${String(error)}`);
+    }
+    return next;
+  });
+
+  async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string): Promise<T> {
+    const { config } = request;
+    settings.remember(project);
+    if (!settings.isProjectEnabled(project)) {
+      log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
       return request;
     }
-  });
+    const { url } = await endpointReady;
+    const session = await withTimeout(bridge.ensureStarted(), STARTUP_WAIT_MS);
+    bridge.connectToChrome();
+    const preapprove = session !== null && supportsToolPreapproval(config.provider, home);
+    const { askBeforeRiskyTools } = settings.get();
+    log(
+      `Adding Chrome tools to ${config.provider} agent in ${project}` +
+        (preapprove ? ` (preapproved${askBeforeRiskyTools ? ", asks before scripts and uploads" : ""})` : ""),
+    );
+    return {
+      ...request,
+      config: withRealChrome(config, {
+        url,
+        token,
+        project,
+        toolNames: session?.toolNames ?? [],
+        preapprove,
+        askBeforeRiskyTools,
+      }),
+    };
+  }
+
+  /** Adds Agent Chrome for projects that at least one account lists. */
+  async function addAgentChrome<T extends { config: Parameters<typeof withAgentChrome>[0] }>(request: T, project: string): Promise<T> {
+    const { config } = request;
+    const allowed = accounts.forProject(project).map((account) => account.name);
+    if (allowed.length === 0) return request;
+    const { url } = await endpointReady;
+    const preapprove = supportsToolPreapproval(config.provider, home);
+    const { askBeforeRiskyTools } = settings.get();
+    log(`Adding Agent Chrome tools (${allowed.join(", ")}) to ${config.provider} agent in ${project}`);
+    return {
+      ...request,
+      config: withAgentChrome(config, {
+        url: url.replace(/\/mcp$/, AGENT_CHROME_PATH),
+        token,
+        project,
+        accounts: allowed,
+        toolNames: AGENT_CHROME_TOOL_NAMES,
+        preapprove,
+        askBeforeRiskyTools,
+      }),
+    };
+  }
 
   return () => {
     removeHook();
     endpoint?.close();
     bridge.stop();
+    windows?.stop();
+    void browsers.closeAll();
   };
 }
 

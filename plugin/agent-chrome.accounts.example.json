@@ -1,0 +1,9 @@
+{
+  "host": "MY-AGENT-PC",
+  "maxTabsPerSite": 3,
+  "accounts": [
+    { "name": "work-alice", "color": "#1a73e8", "projects": ["Work App", "Work App *"] },
+    { "name": "work-bob", "color": "#e8710a", "projects": ["Work App", "Work App *"] },
+    { "name": "personal", "color": "#9334e6", "projects": ["Home Projects"] }
+  ]
+}
