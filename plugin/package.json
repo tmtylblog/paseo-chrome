@@ -28,5 +28,8 @@
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"
+  },
+  "dependencies": {
+    "patchright": "1.64.3"
   }
 }

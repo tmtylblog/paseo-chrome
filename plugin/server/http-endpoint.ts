@@ -7,12 +7,16 @@ import { TAB_GROUPS_EXTENSION_ORIGIN } from "./tab-groups";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 /** Agents send their project name here so their tabs can be grouped. */
 export const PROJECT_HEADER = "x-paseo-project";
+/** Agent Chrome's MCP server, next to the chrome tools' /mcp. */
+export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
 
 type Handle = (message: JsonRpcMessage, project: string | null) => Promise<JsonRpcMessage | null>;
 
 interface EndpointOptions {
   token: string;
   handle: Handle;
+  /** Handles Agent Chrome's MCP messages, when that mode is available. */
+  agentChrome?: Handle;
   claimTabGroup: () => string | null;
   getSettings: () => Settings;
   updateSettings: (patch: unknown) => Settings;
@@ -24,8 +28,8 @@ export interface McpEndpoint {
 }
 
 /**
- * A stateless MCP Streamable HTTP endpoint on loopback. Every agent connects to /mcp, and each
- * message goes to `handle`. Agent requests need the bearer token, and requests from web pages
+ * A stateless MCP Streamable HTTP endpoint on loopback. Agents connect to /mcp for the chrome tools,
+ * whose messages go to `handle`, and to /agent-chrome/mcp for Agent Chrome. Agent requests need the bearer token, and requests from web pages
  * (any with an Origin header) are refused so a site can't reach the browser through it. The
  * Paseo Chrome extension, and only it, may call /tab-groups/claim and /settings.
  */
@@ -75,7 +79,8 @@ async function serve(request: IncomingMessage, response: ServerResponse, options
     sendJson(response, Object.keys(patch ?? {}).length ? options.updateSettings(patch) : options.getSettings());
     return;
   }
-  if (path !== "/mcp") {
+  const handle = path === "/mcp" ? options.handle : path === AGENT_CHROME_PATH ? options.agentChrome : undefined;
+  if (!handle) {
     response.writeHead(404).end();
     return;
   }
@@ -108,7 +113,7 @@ async function serve(request: IncomingMessage, response: ServerResponse, options
   const header = request.headers[PROJECT_HEADER];
   const project = typeof header === "string" && header ? decodeURIComponent(header) : null;
   const messages = (Array.isArray(body) ? body : [body]) as JsonRpcMessage[];
-  const replies = (await Promise.all(messages.map((message) => options.handle(message, project)))).filter(
+  const replies = (await Promise.all(messages.map((message) => handle(message, project)))).filter(
     (reply): reply is JsonRpcMessage => reply !== null,
   );
   if (replies.length === 0) {

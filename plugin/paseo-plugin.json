@@ -1,7 +1,7 @@
 {
   "id": "real-chrome",
   "name": "Paseo Chrome",
-  "description": "Lets agents drive your everyday Chrome, with your logins, through Chrome DevTools MCP",
+  "description": "Lets agents drive your everyday Chrome, with your logins, through Chrome DevTools MCP; and Agent Chrome, a separate agent-only Chrome with one window per account",
   "media": [],
   "requirements": {
     "paseo": ">=0.12.0"
