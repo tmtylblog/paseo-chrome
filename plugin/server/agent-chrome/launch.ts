@@ -32,10 +32,14 @@ export function windowTitle(account: string): string {
  *   browser holding real logins.
  * - No focus emulation (`focusControl`): the page sees real window focus, and the input layer
  *   brings the window forward before acting.
- * - `--test-type`, which stops Chrome showing a warning bar for the flag Patchright uses to keep
- *   navigator.webdriver false. It isn't visible to pages.
  * - None of Playwright's defaults that make Chrome unlike an everyday install (no field trials,
- *   background networking off, a forced colour profile). Chrome sync stays off.
+ *   background networking off, a forced colour profile, third-party storage not partitioned).
+ *   Chrome sync stays off.
+ * - No `--test-type`. It hid the warning bar for the flag Patchright uses to keep
+ *   navigator.webdriver false, but it also makes Chrome drop its Google speech voices, which is
+ *   how Fingerprint.com told Agent Chrome from Google Chrome. Without it the bar shows on the tab
+ *   Chrome opens at startup, so AccountBrowsers closes that tab before any page loads; new tabs
+ *   don't get the bar.
  */
 export function launchOptions(account: Account, { headless = false } = {}): LaunchOptions {
   return {
@@ -47,10 +51,47 @@ export function launchOptions(account: Account, { headless = false } = {}): Laun
     reducedMotion: null,
     forcedColors: null,
     focusControl: true,
-    ignoreDefaultArgs: ["--disable-field-trial-config", "--disable-background-networking", "--force-color-profile=srgb"],
-    args: ["--test-type", `--window-name=${windowTitle(account.name)}`],
+    ignoreDefaultArgs: [
+      "--disable-field-trial-config",
+      "--disable-background-networking",
+      "--force-color-profile=srgb",
+      `--disable-features=${PLAYWRIGHT_DISABLED_FEATURES.join(",")}`,
+    ],
+    args: [`--disable-features=${AGENT_CHROME_DISABLED_FEATURES.join(",")}`, `--window-name=${windowTitle(account.name)}`],
   };
 }
+
+/**
+ * The `--disable-features` list Patchright 1.64.3 passes by default (its chromiumSwitches). It has
+ * to match exactly for ignoreDefaultArgs to drop it; a test checks it against the installed
+ * Patchright.
+ */
+export const PLAYWRIGHT_DISABLED_FEATURES = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync",
+  "DestroyProfileOnBrowserClose",
+  "DialMediaRouteProvider",
+  "GlobalMediaControls",
+  "HttpsUpgrades",
+  "LensOverlay",
+  "PaintHolding",
+  "ThirdPartyStoragePartitioning",
+  "BlockOriginHeaderModificationOnRedirect",
+  "AvoidCorsURLLoaderRestartOnRedirect",
+  "Translate",
+  "AutoDeElevate",
+  "OptimizationHints",
+  "NetworkTimeServiceQuerying",
+  "AimEnabled",
+  "msForceBrowserSignIn",
+  "msEdgeUpdateLaunchServicesPreferredVersion",
+];
+
+/**
+ * Playwright's list minus ThirdPartyStoragePartitioning: everyday Chrome partitions third-party
+ * storage, and a page can tell when it doesn't. (Playwright turns it off for request interception,
+ * which Agent Chrome doesn't use.)
+ */
+export const AGENT_CHROME_DISABLED_FEATURES = PLAYWRIGHT_DISABLED_FEATURES.filter((feature) => feature !== "ThirdPartyStoragePartitioning");
 
 /**
  * Gives a new profile the account's name and a strong theme colour before Chrome first opens it, so

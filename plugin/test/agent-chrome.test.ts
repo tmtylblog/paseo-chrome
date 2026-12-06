@@ -13,7 +13,7 @@ import { AccountBrowsers } from "../server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
 import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
 import { HumanInput } from "../server/agent-chrome/input";
-import { launchOptions, windowTitle } from "../server/agent-chrome/launch";
+import { launchOptions, PLAYWRIGHT_DISABLED_FEATURES, windowTitle } from "../server/agent-chrome/launch";
 import { loadPatchright, pluginDirectory } from "../server/agent-chrome/load-patchright";
 import { MERGED_PREFIX, withMergedAgentChrome } from "../server/agent-chrome/merged";
 import { Pacing, siteOf } from "../server/agent-chrome/pacing";
@@ -156,10 +156,28 @@ describe("Agent Chrome launch settings", () => {
     assert.equal(options.chromiumSandbox, true);
     assert.equal(options.colorScheme, null);
     assert.equal(options.focusControl, true);
-    assert.ok(options.args?.includes("--test-type"));
-    assert.ok(options.args?.includes(`--window-name=${windowTitle("x")}`));
-    assert.ok(!(options.ignoreDefaultArgs as string[]).includes("--disable-sync"), "Chrome sync stays off");
-    assert.ok((options.ignoreDefaultArgs as string[]).includes("--disable-field-trial-config"));
+    assert.ok(!options.args.includes("--test-type"), "--test-type drops Chrome's Google voices, which gives it away");
+    assert.ok(options.args.includes(`--window-name=${windowTitle("x")}`));
+    assert.ok(!options.ignoreDefaultArgs.includes("--disable-sync"), "Chrome sync stays off");
+    assert.ok(options.ignoreDefaultArgs.includes("--disable-field-trial-config"));
+  });
+
+  it("leave third-party storage partitioned, like everyday Chrome", () => {
+    const options = launchOptions({ name: "x", color: "#000000", projects: [] });
+    assert.ok(options.ignoreDefaultArgs.includes(`--disable-features=${PLAYWRIGHT_DISABLED_FEATURES.join(",")}`));
+    const ours = options.args.find((arg) => arg.startsWith("--disable-features="))!;
+    assert.ok(!ours.includes("ThirdPartyStoragePartitioning"));
+    assert.equal(ours, `--disable-features=${PLAYWRIGHT_DISABLED_FEATURES.filter((f) => f !== "ThirdPartyStoragePartitioning").join(",")}`);
+  });
+
+  it("drop exactly the --disable-features list the installed Patchright passes", () => {
+    // ignoreDefaultArgs only drops an exact match, so a Patchright update that changes its list
+    // must fail here rather than silently turn partitioning off again.
+    const bundle = readFileSync(join(__dirname, "..", "node_modules", "patchright-core", "lib", "coreBundle.js"), "utf8");
+    const block = /disabledFeatures = \[([\s\S]*?)\]\.filter\(\(feature\) => feature && feature !== "MediaRouter"\)/.exec(bundle);
+    assert.ok(block, "Patchright's disabledFeatures list wasn't found");
+    const installed = [...block[1].replace(/\/\/.*$/gm, "").matchAll(/"([^"]+)"/g)].map((m) => m[1]).filter((f) => f !== "MediaRouter");
+    assert.deepEqual(installed, PLAYWRIGHT_DISABLED_FEATURES);
   });
 });
 
@@ -523,6 +541,14 @@ describe("Agent Chrome tools (headless)", () => {
     } finally {
       settings.update({ restrictToOwnTabs: true });
     }
+  });
+
+  it("close the startup tab (it carries Chrome's flag warning) and keep one fresh tab open", async () => {
+    const context = await browsers.context({ name: "gamma", color: "#000000", projects: [] });
+    const pages = context.pages();
+    assert.equal(pages.length, 1, "only the fresh tab is left");
+    assert.equal(pages[0].url(), "about:blank");
+    assert.equal(pages[0].isClosed(), false);
   });
 
   it("keep each account's logins apart: separate profiles, separate cookies", async () => {
