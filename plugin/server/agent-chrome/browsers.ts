@@ -114,6 +114,17 @@ export class AccountBrowsers {
       }
       throw new Error(`Agent Chrome couldn't start the ${account.name} browser: ${text.split("\n")[0]}`);
     }
+    // The tab Chrome opens at startup carries the "unsupported command-line flag" bar (see
+    // launchOptions); tabs opened afterwards don't. Open a fresh tab first, so the window stays
+    // open, then close the startup tab before anything loads in it.
+    try {
+      const startup = context.pages();
+      await context.newPage();
+      for (const page of startup) await page.close();
+    } catch (error) {
+      await context.close().catch(() => undefined);
+      throw new Error(`Agent Chrome couldn't prepare the ${account.name} window: ${String(error).split("\n")[0]}`);
+    }
     this.log(`Agent Chrome opened ${account.name}`);
     context.on("close", () => {
       this.log(`Agent Chrome ${account.name} closed`);
