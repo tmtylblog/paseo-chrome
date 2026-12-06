@@ -2,8 +2,20 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Account } from "./accounts";
 
-/** Patchright's options for launchPersistentContext, plus focusControl, which it accepts but doesn't type. */
-export type LaunchOptions = NonNullable<Parameters<typeof import("patchright").chromium.launchPersistentContext>[1]> & { focusControl?: boolean };
+/** The options Agent Chrome passes to Patchright's launchPersistentContext (see browser-types.ts). */
+export interface LaunchOptions {
+  channel: string;
+  headless: boolean;
+  viewport: null;
+  chromiumSandbox: boolean;
+  colorScheme: null;
+  reducedMotion: null;
+  forcedColors: null;
+  /** Accepted by Patchright but not in its types: turns off focus emulation. */
+  focusControl: boolean;
+  ignoreDefaultArgs: string[];
+  args: string[];
+}
 
 /** The title every window of an account's browser has, so it can be found and told apart. */
 export function windowTitle(account: string): string {

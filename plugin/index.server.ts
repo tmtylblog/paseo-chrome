@@ -5,6 +5,7 @@ import { AccountBrowsers } from "./server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "./server/agent-chrome/handler";
 import { HumanInput } from "./server/agent-chrome/input";
 import { seedProfile } from "./server/agent-chrome/launch";
+import { loadPatchright } from "./server/agent-chrome/load-patchright";
 import { Pacing } from "./server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
@@ -42,7 +43,8 @@ export default function contribute(server: PluginServerContext) {
   // Off unless this PC has the local accounts file and is the host it names.
   const accounts = new AccountsStore(log);
   const windows = process.platform === "win32" ? new PowerShellWindows(agentChromeHome(), log) : null;
-  const browsers = new AccountBrowsers(async (dir, options) => (await import("patchright")).chromium.launchPersistentContext(dir, options), log);
+  // Patchright is loaded from the plugin folder at runtime, never bundled (see browser-types.ts).
+  const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log);
   const agentChrome = createAgentChromeHandler(new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows), settings, pacing: new Pacing() }));
   if (process.platform === "win32") {
     // Give each account's profile its name and colour now, so it looks right even if the user opens

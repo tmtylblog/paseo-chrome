@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import type { Locator } from "patchright";
+import type { Locator } from "./browser-types";
 import type { JsonRpcMessage } from "../chrome-bridge";
 import type { SettingsStore } from "../settings";
 import { toolError } from "../tab-ownership";

@@ -1,4 +1,4 @@
-import type { BrowserContext, Dialog, Page } from "patchright";
+import type { BrowserContext, Dialog, Page } from "./browser-types";
 import { profileDir, type Account } from "./accounts";
 import { launchOptions, seedProfile, windowTitle } from "./launch";
 
