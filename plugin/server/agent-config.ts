@@ -1,5 +1,5 @@
 import type { PluginBeforeRequests } from "@getpaseo/plugin/server";
-import { PROJECT_HEADER } from "./http-endpoint";
+import { PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER } from "./http-endpoint";
 
 type AgentSessionConfig = PluginBeforeRequests["agent.create"]["config"];
 
@@ -96,10 +96,19 @@ export function withAgentChrome(
       ]
     : null;
 
+  // Tell /mcp this agent has its own agent_chrome server, so the chrome server doesn't list Agent
+  // Chrome's tools a second time (it does for agents made before Agent Chrome existed).
+  const chrome = config.mcpServers?.[CHROME_MCP_SERVER_NAME];
+  const chromeServer: Record<string, NonNullable<typeof chrome>> =
+    chrome && chrome.type === "http"
+      ? { [CHROME_MCP_SERVER_NAME]: { ...chrome, headers: { ...chrome.headers, [SEPARATE_AGENT_CHROME_HEADER]: "separate" } } }
+      : {};
+
   return {
     ...config,
     mcpServers: {
       ...config.mcpServers,
+      ...chromeServer,
       [AGENT_CHROME_SERVER_NAME]: {
         type: "http",
         url: options.url,

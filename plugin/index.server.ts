@@ -6,6 +6,7 @@ import { createAgentChromeHandler } from "./server/agent-chrome/handler";
 import { HumanInput } from "./server/agent-chrome/input";
 import { seedProfile } from "./server/agent-chrome/launch";
 import { loadPatchright } from "./server/agent-chrome/load-patchright";
+import { withMergedAgentChrome } from "./server/agent-chrome/merged";
 import { Pacing } from "./server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
@@ -64,6 +65,8 @@ export default function contribute(server: PluginServerContext) {
     token,
     handle,
     agentChrome,
+    // Agents made before Agent Chrome existed only reach /mcp; they find its tools there.
+    mergedHandle: withMergedAgentChrome(handle, agentChrome, (project) => accounts.unavailable() === null && accounts.forProject(project).length > 0),
     claimTabGroup: () => tabGroups.claim(),
     getSettings: () => settings.get(),
     updateSettings: (patch) => {

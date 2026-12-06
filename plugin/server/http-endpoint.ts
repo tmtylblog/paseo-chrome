@@ -9,6 +9,11 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 export const PROJECT_HEADER = "x-paseo-project";
 /** Agent Chrome's MCP server, next to the chrome tools' /mcp. */
 export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
+/**
+ * Sent on /mcp by agents that also have their own agent_chrome server. Agents without it were made
+ * before Agent Chrome existed and get its tools on /mcp instead (see agent-chrome/merged.ts).
+ */
+export const SEPARATE_AGENT_CHROME_HEADER = "x-paseo-agent-chrome";
 
 type Handle = (message: JsonRpcMessage, project: string | null) => Promise<JsonRpcMessage | null>;
 
@@ -17,6 +22,8 @@ interface EndpointOptions {
   handle: Handle;
   /** Handles Agent Chrome's MCP messages, when that mode is available. */
   agentChrome?: Handle;
+  /** /mcp for agents without their own agent_chrome server: the chrome tools plus Agent Chrome's. */
+  mergedHandle?: Handle;
   claimTabGroup: () => string | null;
   getSettings: () => Settings;
   updateSettings: (patch: unknown) => Settings;
@@ -79,7 +86,9 @@ async function serve(request: IncomingMessage, response: ServerResponse, options
     sendJson(response, Object.keys(patch ?? {}).length ? options.updateSettings(patch) : options.getSettings());
     return;
   }
-  const handle = path === "/mcp" ? options.handle : path === AGENT_CHROME_PATH ? options.agentChrome : undefined;
+  const separate = request.headers[SEPARATE_AGENT_CHROME_HEADER] === "separate";
+  const chromeHandle = !separate && options.mergedHandle ? options.mergedHandle : options.handle;
+  const handle = path === "/mcp" ? chromeHandle : path === AGENT_CHROME_PATH ? options.agentChrome : undefined;
   if (!handle) {
     response.writeHead(404).end();
     return;
