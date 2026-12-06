@@ -15,11 +15,12 @@ import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
 import { HumanInput } from "../server/agent-chrome/input";
 import { launchOptions, windowTitle } from "../server/agent-chrome/launch";
 import { loadPatchright, pluginDirectory } from "../server/agent-chrome/load-patchright";
+import { MERGED_PREFIX, withMergedAgentChrome } from "../server/agent-chrome/merged";
 import { Pacing, siteOf } from "../server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
 import { PowerShellWindows, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
-import { AGENT_CHROME_PATH, PROJECT_HEADER, startMcpEndpoint } from "../server/http-endpoint";
+import { AGENT_CHROME_PATH, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, startMcpEndpoint } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
 
 /** A seeded random source, so plan tests don't flake. */
@@ -290,6 +291,60 @@ describe("Agent Chrome windows", () => {
       windows.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("agents made before Agent Chrome existed", () => {
+  // They only have the chrome server at /mcp, so Agent Chrome's tools are added there.
+  const chromeTools = [{ name: "list_pages" }, { name: "new_page" }];
+  const calls: { name: string; project: string | null }[] = [];
+  const chrome = async (message: JsonRpcMessage, project: string | null): Promise<JsonRpcMessage> => {
+    if (message.method === "tools/list") return { jsonrpc: "2.0", id: message.id, result: { tools: chromeTools } };
+    calls.push({ name: `chrome:${String(message.params?.name)}`, project });
+    return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "chrome" }] } };
+  };
+  const agentChrome = async (message: JsonRpcMessage, project: string | null): Promise<JsonRpcMessage> => {
+    calls.push({ name: `agent:${String(message.params?.name)}`, project });
+    return { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "agent" }] } };
+  };
+  const merged = withMergedAgentChrome(chrome, agentChrome, (project) => project === "Listed");
+  const list = async (project: string | null) =>
+    ((await merged({ jsonrpc: "2.0", id: 1, method: "tools/list" }, project))!.result as { tools: { name: string }[] }).tools.map((t) => t.name);
+  const call = (name: string, project: string | null) => merged({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: {} } }, project);
+
+  it("see Agent Chrome's tools on /mcp, prefixed, in a project an account lists", async () => {
+    const names = await list("Listed");
+    assert.deepEqual(names.slice(0, 2), ["list_pages", "new_page"]);
+    assert.deepEqual(names.slice(2), AGENT_CHROME_TOOL_NAMES.map((name) => MERGED_PREFIX + name));
+  });
+
+  it("see only the chrome tools anywhere Agent Chrome isn't available (another project, or a PC without it)", async () => {
+    assert.deepEqual(await list("Other"), ["list_pages", "new_page"]);
+    assert.deepEqual(await list(null), ["list_pages", "new_page"]);
+    const refused = await call(MERGED_PREFIX + "list_accounts", "Other");
+    assert.equal((refused!.result as { isError?: boolean }).isError, true);
+  });
+
+  it("have prefixed calls go to Agent Chrome without the prefix, and everything else to chrome", async () => {
+    calls.length = 0;
+    await call(MERGED_PREFIX + "list_accounts", "Listed");
+    await call("list_pages", "Listed");
+    assert.deepEqual(calls, [
+      { name: "agent:list_accounts", project: "Listed" },
+      { name: "chrome:list_pages", project: "Listed" },
+    ]);
+  });
+
+  it("aren't new agents: those tell /mcp they have their own agent_chrome server", () => {
+    const base = {
+      provider: "claude",
+      cwd: "C:\\x",
+      mcpServers: { chrome: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer t" } } },
+    } as unknown as Parameters<typeof withAgentChrome>[0];
+    const config = withAgentChrome(base, { url: "u", token: "t", project: "P", accounts: ["a"], toolNames: [], preapprove: false, askBeforeRiskyTools: false });
+    const headers = (config.mcpServers?.chrome as { headers: Record<string, string> }).headers;
+    assert.equal(headers[SEPARATE_AGENT_CHROME_HEADER], "separate");
+    assert.equal(headers.Authorization, "Bearer t");
   });
 });
 
