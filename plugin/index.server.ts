@@ -3,11 +3,13 @@ import { AGENT_CHROME_SERVER_NAME, CHROME_MCP_SERVER_NAME, withAgentChrome, with
 import { AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
 import { AccountBrowsers } from "./server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "./server/agent-chrome/handler";
+import { startDailyHealth } from "./server/agent-chrome/health";
 import { HumanInput } from "./server/agent-chrome/input";
 import { seedProfile } from "./server/agent-chrome/launch";
 import { loadPatchright } from "./server/agent-chrome/load-patchright";
 import { withMergedAgentChrome } from "./server/agent-chrome/merged";
 import { Pacing } from "./server/agent-chrome/pacing";
+import { PcSettings } from "./server/agent-chrome/pc-settings";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
 import { ChromeBridge } from "./server/chrome-bridge";
@@ -40,13 +42,18 @@ export default function contribute(server: PluginServerContext) {
   const settings = new SettingsStore(home);
   const handle = createHandler({ bridge, settings, ownership, tabGroups });
 
-  // Agent Chrome: a separate Chrome only agents use, one profile and window per account.
-  // Off unless this PC has the local accounts file and is the host it names.
+  // Agent Chrome: a separate Chrome only agents use, one profile and window per account, and the
+  // login-less scratch profile for projects no account lists. Off unless this PC has the local
+  // accounts file and is on its hosts list.
   const accounts = new AccountsStore(log);
+  const pc = new PcSettings(log);
+  const quiet = () => pc.focusNever();
   const windows = process.platform === "win32" ? new PowerShellWindows(agentChromeHome(), log) : null;
   // Patchright is loaded from the plugin folder at runtime, never bundled (see browser-types.ts).
-  const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log);
-  const agentChrome = createAgentChromeHandler(new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows), settings, pacing: new Pacing() }));
+  const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log, false, windows, quiet);
+  const agentChrome = createAgentChromeHandler(
+    new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc }),
+  );
   if (process.platform === "win32") {
     // Give each account's profile its name and colour now, so it looks right even if the user opens
     // it from its shortcut to sign in before any agent has used it.
@@ -59,6 +66,9 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  // Whether each profile still looks signed in, from cookie names while it's closed (account_health).
+  const stopHealth = startDailyHealth({ accounts, isOpen: (name) => browsers.isOpen(name), log });
+
   let endpoint: McpEndpoint | null = null;
   const endpointReady = startMcpEndpoint({
     port: ENDPOINT_PORT,
@@ -66,7 +76,7 @@ export default function contribute(server: PluginServerContext) {
     handle,
     agentChrome,
     // Agents made before Agent Chrome existed only reach /mcp; they find its tools there.
-    mergedHandle: withMergedAgentChrome(handle, agentChrome, (project) => accounts.unavailable() === null && accounts.forProject(project).length > 0),
+    mergedHandle: withMergedAgentChrome(handle, agentChrome, (project) => accounts.forProject(project).length > 0),
     claimTabGroup: () => tabGroups.claim(),
     getSettings: () => settings.get(),
     updateSettings: (patch) => {
@@ -98,8 +108,11 @@ export default function contribute(server: PluginServerContext) {
       return request;
     }
     let next = request;
+    // Every project gets Agent Chrome where it runs (its accounts, or scratch), and it's where web
+    // work goes; the everyday Chrome is only added where the user switched it on.
+    const agentChromeHere = accounts.forProject(project).length > 0;
     try {
-      next = await addRealChrome(next, project);
+      next = await addRealChrome(next, project, agentChromeHere);
     } catch (error) {
       // Never block agent creation on the browser.
       log(`Skipping Chrome tools for ${config.provider} agent: ${String(error)}`);
@@ -112,7 +125,7 @@ export default function contribute(server: PluginServerContext) {
     return next;
   });
 
-  async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string): Promise<T> {
+  async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string, agentChromeHere: boolean): Promise<T> {
     const { config } = request;
     settings.remember(project);
     if (!settings.isProjectEnabled(project)) {
@@ -137,15 +150,18 @@ export default function contribute(server: PluginServerContext) {
         toolNames: session?.toolNames ?? [],
         preapprove,
         askBeforeRiskyTools,
+        agentChrome: agentChromeHere,
       }),
     };
   }
 
-  /** Adds Agent Chrome for projects that at least one account lists. */
+  /** Adds Agent Chrome: the accounts that list the project, or the scratch profile. */
   async function addAgentChrome<T extends { config: Parameters<typeof withAgentChrome>[0] }>(request: T, project: string): Promise<T> {
     const { config } = request;
-    const allowed = accounts.forProject(project).map((account) => account.name);
-    if (allowed.length === 0) return request;
+    const profiles = accounts.forProject(project);
+    if (profiles.length === 0) return request;
+    const allowed = profiles.map((account) => account.name);
+    const scratch = profiles.every((account) => account.scratch);
     const { url } = await endpointReady;
     const preapprove = supportsToolPreapproval(config.provider, home);
     const { askBeforeRiskyTools } = settings.get();
@@ -160,12 +176,15 @@ export default function contribute(server: PluginServerContext) {
         toolNames: AGENT_CHROME_TOOL_NAMES,
         preapprove,
         askBeforeRiskyTools,
+        scratch,
+        focusNever: pc.focusNever(),
       }),
     };
   }
 
   return () => {
     removeHook();
+    stopHealth();
     endpoint?.close();
     bridge.stop();
     windows?.stop();

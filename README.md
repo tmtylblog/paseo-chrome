@@ -9,7 +9,7 @@ It comes in two parts:
 
 ![The extension popup](docs/popup.png)
 
-The plugin also has a second, separate mode, **[Agent Chrome](#agent-chrome)**: a Chrome that only agents use, with one window per account, built so websites can't tell it's automated. It doesn't touch your own Chrome.
+The plugin also has a second, separate mode, **[Agent Chrome](#agent-chrome)**: a Chrome that only agents use, with one window per account, built so websites can't tell it's automated. It doesn't touch your own Chrome. Where Agent Chrome runs, it's where agents do all their web work, and your everyday Chrome is off for every project until you switch it on for one.
 
 ## What this can access
 
@@ -21,7 +21,7 @@ What's enforced:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Per-project switch | Off | Chrome is only added to agents in projects you switch on. Switching a project off refuses its agents' calls straight away. |
+| Per-project switch | Off | Chrome is only added to agents in projects you switch on. Switching a project off refuses its agents' calls straight away. An update on 2026-12-14 switched every existing project off once, and new projects with it; your choices after that stick. |
 | Keep agents in their own tabs | On | Agents only see and act on tabs their project opened (and popups from those tabs). Your tabs and other projects' tabs are hidden and refused. Which tab belongs to whom comes from Chrome DevTools MCP's structured output, never from text a web page could write. Applies right away. |
 | Ask before scripts and uploads | On | `evaluate_script` and `upload_file` need your approval in Paseo; other Chrome tools run without prompting. While it's on, `javascript:` URLs and `navigate_page`'s `initScript` are refused, so navigation can't be used to run scripts instead. The approval prompt applies to agents started after you change it; the refusals apply right away. |
 
@@ -71,23 +71,41 @@ It's the real Google Chrome installed on the PC, started by [Patchright](https:/
 
 In testing, Agent Chrome got the same result as an untouched Chrome on Fingerprint.com's demo, Pixelscan, a PerimeterX site and a Kasada site, and the debugging-based mode above was caught by all four.
 
-Windows only, and on one PC: the one named in its accounts file.
+Windows only, on the PCs named in its accounts file.
 
 ### Accounts and who can use them
 
-Accounts live in a local file on the Agent Chrome PC, `%LOCALAPPDATA%\AgentChrome\accounts.json`. It's never in this repo, since it names your accounts and projects. Copy [`plugin/agent-chrome.accounts.example.json`](plugin/agent-chrome.accounts.example.json) there and fill it in:
+Accounts live in a local file on each Agent Chrome PC, `%LOCALAPPDATA%\AgentChrome\accounts.json`. It's never in this repo, since it names your accounts and projects. Copy [`plugin/agent-chrome.accounts.example.json`](plugin/agent-chrome.accounts.example.json) there and fill it in. With several PCs, keep one copy somewhere they all reach and have each PC copy it over (keeping its last copy when the shared one can't be read), so they share one list:
 
-- `host`: the computer name of the PC Agent Chrome runs on. On every other PC, Agent Chrome stays off, and anything that reaches it is told where it runs. A PC without the file has no Agent Chrome at all.
-- `accounts`: each account's `name`, window `color`, and the `projects` that may use it. Projects are the names Paseo shows in its sidebar; `*` matches anything and case doesn't matter. A project no account lists gets no Agent Chrome.
+- `hosts`: the computer names of the PCs Agent Chrome runs on. On any other PC that has the file, Agent Chrome stays off and says where it runs, so one shared list is also each PC's off switch. Leave it out to run on every PC that has the file. The older single `host` still works. A PC without the file has no Agent Chrome at all.
+- `accounts`: each account's `name`, window `color`, the `projects` that may use it, and optionally the `sites` it should stay signed in to (for `account_health`). Projects are the names Paseo shows in its sidebar; `*` matches anything and case doesn't matter. Names only: no passwords or cookies go in this file.
 - `maxTabsPerSite` (optional, 3 if left out): the most tabs one account may have open on one site.
 
+A project no account lists gets **scratch**: a profile with no logins, shared by all such projects and wiped every time its browser starts. So does every project if the file can't be read, which hands out no account. `scratch` is reserved as an account name.
+
 Edits apply to the next tool call. Profiles live in `%LOCALAPPDATA%\AgentChrome\Profiles\<account>`.
+
+### A PC someone works at: focus "never"
+
+Normally Agent Chrome brings the account's window to the front before acting, so the page sees real focus. On a PC someone uses, put `{ "focus": "never" }` in that PC's own `%LOCALAPPDATA%\AgentChrome\settings.json` (not the shared accounts list). Then:
+
+- Each tab opens in a background window of its own, through DevTools, so no tab ever has to be switched to. Nothing calls Windows to activate a window, and an action on a tab that isn't showing is refused.
+- Mouse paths are still posted to the window. Presses and the wheel go over DevTools at the same spot: a posted press makes Chrome take the foreground, and a posted wheel goes to whatever window is under the pointer, which may be yours. Keys always went over DevTools. A minimised window is restored without being activated.
+- After each action the plugin stops the window flashing in the taskbar. If an Agent Chrome window took the foreground anyway while nobody had touched the keyboard or mouse since the action began, the plugin hands it straight back.
+- `autofill_login` is refused, since 1Password's shortcut needs keyboard focus. Browser and extension shortcuts can't be sent over DevTools. Agents are told to ask you to sign in.
+- `document.hasFocus()` is false in a page until the agent first clicks in it, then true, although the window never comes to the front. A page can tell its window isn't the active one in other ways too, so this mode is a little easier to spot than the default.
+- Measured on a real display: clicks, typing and scrolling all landed in a covered window and the foreground never moved. The one exception is starting an account's browser, once per Paseo run. If you haven't used the PC for a while, Windows lets Chrome's first window take the foreground, and the plugin hands it back in about 0.15 seconds. While you're working, Windows doesn't let it.
+- A missing settings file means the default ("front"); one that can't be read is treated as "never".
+
+### Checking sign-ins: account_health
+
+`account_health` (read-only) reports, per account on this PC, whether key sites still look signed in. That covers sites whose sign-in cookie it knows by name (Google, Microsoft, Slack, GitHub, LinkedIn, X, Instagram, TikTok, Pinterest, Claude and Amazon Seller Central) and each account's `sites`; for a listed site it doesn't know, any cookie whose name looks like a session counts. It reads only cookie names and expiry dates, never values, from a copy of the profile's cookie database, and only while the profile is closed. Open profiles show the last check. The plugin runs the same check a couple of minutes after the daemon starts and then daily, and writes it to `%LOCALAPPDATA%\AgentChrome\health.json`, which you can collect from several PCs. A listed site that isn't signed in is marked `EXPECTED SIGNED IN`. A cookie can look valid after the site has ended the session, so "signed in" means "probably".
 
 ### Setting up the Agent Chrome PC
 
 - **View it with Moonlight/Sunshine, not Remote Desktop.** Remote Desktop swaps in its own display and graphics, which changes what pages see (screen, GPU), so a desktop you've viewed over RDP no longer looks like an ordinary PC.
 - **Keep a monitor or an HDMI dummy plug attached,** so Windows always has a real display and GPU.
-- **Keep agent windows visible:** not minimised (Agent Chrome restores them, but it shows).
+- **Keep agent windows visible:** not minimised (Agent Chrome restores them, but it shows). With focus "never" they can be behind other windows, but not minimised for long.
 - **Update Chrome and Patchright together.** Patchright is pinned in `plugin/package.json`; when Chrome updates, check Patchright has a matching release.
 - **Use the home connection,** with no VPN or proxy.
 
@@ -103,13 +121,14 @@ Logins stay in the profile. Google ties its Windows sessions to the device, so p
 
 ### What agents get
 
-- An `agent_chrome` MCP server on new agents in projects at least one account lists, with guidance naming those accounts. It's preapproved like the chrome tools, and **Ask before scripts and uploads** applies to it too.
-- `list_accounts` and `use_account`, and tools shaped like the chrome ones: `list_pages`, `new_page` (takes an optional `account`), `close_page`, `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `fill`, `type_text`, `press_key`, `scroll`, `wait_for`, `handle_dialog`, `evaluate_script`, `upload_file`, and `autofill_login`.
+- An `agent_chrome` MCP server on every new agent on a PC where Agent Chrome runs, with guidance to use it for all web work and naming the project's accounts (or explaining scratch). It's preapproved like the chrome tools, and **Ask before scripts and uploads** applies to it too. If you switch your everyday Chrome on for a project, its agents are told to use it only when you ask for it, or when a task needs a login none of the project's accounts has.
+- `list_accounts` and `use_account`, and tools shaped like the chrome ones: `list_pages`, `new_page` (takes an optional `account`), `close_page`, `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `fill`, `type_text`, `press_key`, `scroll`, `wait_for`, `handle_dialog`, `evaluate_script`, `upload_file`, `autofill_login` and `account_health`.
 - `evaluate_script` runs in an isolated world by default: it sees the DOM but not the page's variables, and leaves no trace. `mainWorld: true` sees the variables but can be noticed.
 
 What's enforced:
 
-- **Account access.** A project only reaches accounts whose list includes it, checked on every call. A broken accounts file gives every project nothing, not everything.
+- **Account access.** A project only reaches accounts whose list includes it, checked on every call. A broken accounts file gives every project only scratch, not everything.
+- **Scratch holds no logins.** It's wiped every time it starts, `autofill_login` refuses it, it has no sign-in shortcut, and agents are told never to sign in or enter personal details there. That last part is guidance: an agent could still type into a sign-in form, and the login would last until scratch next starts.
 - **Signing in.** Passwords are never typed: `fill` and `type_text` refuse password fields. `autofill_login` clicks into the login field and presses 1Password's autofill shortcut (`Ctrl+\`) as real keyboard input.
 - **Bot checks.** When a page shows a CAPTCHA, Turnstile, press-and-hold or similar check, input on that tab is refused. The agent is told to stop and ask you to solve it in the account's window, and never to use a solving service.
 - **A person's pace.**
@@ -120,7 +139,7 @@ What's enforced:
   - Typos are only made in prose, never in emails, URLs, codes, numbers or when an agent asks for `exact`.
 - **Screenshots** show only what's on screen. Full-page screenshots resize the page, which sites can notice, so there aren't any.
 - **Tabs and pages.** **Keep agents in their own tabs** applies: projects sharing an account only see and use the tabs they opened, and popups from them. Agents can only open web pages (`http`, `https`, `data:`, `about:blank`).
-- **Windows.** A minimised window is restored before any action. If it won't restore, the action is refused. Actions on one account's window run one at a time.
+- **Windows.** A minimised window is restored before any action. If it won't restore, the action is refused. Actions on one account's window run one at a time. With focus "never", see above.
 - **Console.** Console tools answer with a clear error: Agent Chrome never switches on the console DevTools uses, because that's one of the things sites detect.
 
 ### What it can't promise
@@ -129,10 +148,10 @@ Nothing is invisible to every site. Measured and known:
 
 - **IP and behaviour still count.** Some sites challenged an untouched Chrome on the same IP too. Agent Chrome can't do better than the IP and the account's history allow, and an agent acting faster or more regularly than a person can still be spotted.
 - **Profiles on one PC share a device fingerprint.** Fingerprint.com gave two different profiles the same visitor ID, so sites that fingerprint devices can tell that two accounts are used from the same computer.
-- **Bringing a window forward takes the focus on that PC's desktop.** Agent Chrome puts the account's window in front before acting, so the page sees real focus. On a desktop someone is using, that interrupts them. `autofill_login` sends real keystrokes, so typing on that PC at the same moment would mix in.
+- **Bringing a window forward takes the focus on that PC's desktop.** By default Agent Chrome puts the account's window in front before acting, so the page sees real focus. On a desktop someone is using, that interrupts them, so use focus "never" there. `autofill_login` sends real keystrokes, so typing on that PC at the same moment would mix in.
 - **The window has to stay where Windows can draw it.** Coordinates are worked out from the window's position and the screen's scaling; this was tested at 100% on one monitor. If someone moves the real mouse over an agent's window, that movement mixes in.
 - **Choosing an option in a select box** sets it directly (the mouse goes to the box, but Chrome's own dropdown isn't used), so the page sees a scripted change event there.
-- **Smaller things:** console messages aren't available, and `--test-type` is on. That's a Chrome switch that hides its warning bar for the flag that keeps `navigator.webdriver` false; pages can't see it.
+- **Smaller things:** console messages aren't available.
 - **Not tested:**
   - Fingerprint.com's full model (only its reduced public demo).
   - Akamai's sensor validation against an untouched Chrome.
@@ -148,7 +167,7 @@ npm run typecheck
 npm test
 ```
 
-The tests drive a throwaway headless Chrome, never your own, and need network access the first time to download Chrome DevTools MCP. Agent Chrome's tests run Patchright against the installed Google Chrome, headless and on temporary profiles; its Windows-message input is checked by hand (see the spike folder), since it needs a visible window.
+The tests drive a throwaway headless Chrome, never your own, and need network access the first time to download Chrome DevTools MCP. Agent Chrome's tests run Patchright against the installed Google Chrome, headless and on temporary profiles; its Windows-message input and focus "never" are checked by hand on a real display, since they need visible windows.
 
 The extension's ID is fixed by the public `key` in `extension/manifest.json`, so the plugin can trust requests from it. There's no private key in this repo. If you publish the extension to the Chrome Web Store, it gets a new ID, and `TAB_GROUPS_EXTENSION_ORIGIN` in `plugin/server/tab-groups.ts` needs to match.
 

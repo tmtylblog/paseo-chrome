@@ -1,14 +1,14 @@
 // Agent Chrome: account rules, input plans and window handling, then the tools against a throwaway
 // headless Google Chrome driven by Patchright (never an account profile). Run with `npm test`.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { AGENT_CHROME_SERVER_NAME, RISKY_TOOLS, withAgentChrome } from "../server/agent-config";
-import { AccountsStore, parseAccounts, parseConfig, projectMatches } from "../server/agent-chrome/accounts";
+import { AccountsStore, parseAccounts, parseConfig, projectMatches, SCRATCH } from "../server/agent-chrome/accounts";
 import { AccountBrowsers } from "../server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
 import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
@@ -18,7 +18,7 @@ import { loadPatchright, pluginDirectory } from "../server/agent-chrome/load-pat
 import { MERGED_PREFIX, withMergedAgentChrome } from "../server/agent-chrome/merged";
 import { Pacing, siteOf } from "../server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
-import { PowerShellWindows, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
+import { PowerShellWindows, quietWindow, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
 import { AGENT_CHROME_PATH, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, startMcpEndpoint } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
@@ -58,34 +58,52 @@ describe("Agent Chrome accounts", () => {
       assert.equal(store.file, join(home, "accounts.json"));
     }));
 
-  it("are off, saying where Agent Chrome runs, on any PC but the host the file names", () =>
+  it("are off, saying where Agent Chrome runs, on any PC its hosts list leaves out", () =>
     withHome(() => {
       const store = new AccountsStore(() => {}, "LAPTOP");
-      write(store, { host: "AGENT-PC", accounts: [{ name: "a", projects: ["*"] }] });
-      assert.deepEqual(store.forProject("Anything"), []);
-      assert.match(store.unavailable() ?? "", /runs on AGENT-PC, not on this PC \(LAPTOP\)/);
+      write(store, { hosts: ["AGENT-PC", "OTHER-PC"], accounts: [{ name: "a", projects: ["*"] }] });
+      assert.deepEqual(store.forProject("Anything"), [], "not even scratch");
+      assert.match(store.unavailable() ?? "", /runs on AGENT-PC, OTHER-PC, not on this PC \(LAPTOP\)/);
+      write(store, { host: "AGENT-PC", accounts: [] });
+      assert.match(store.unavailable() ?? "", /runs on AGENT-PC, not on this PC/, "the older single host still works");
     }));
 
-  it("give each project the accounts that list it, on the host, and pick up edits without a restart", () =>
+  it("run on every PC in the hosts list, or every PC with the file when there's no list", () =>
+    withHome(() => {
+      for (const pc of ["AGENT-PC", "other-pc"]) {
+        const store = new AccountsStore(() => {}, pc);
+        write(store, { hosts: ["AGENT-PC", "OTHER-PC"], accounts: [{ name: "a", projects: ["*"] }] });
+        assert.equal(store.unavailable(), null, pc);
+      }
+      const anywhere = new AccountsStore(() => {}, "ANY-PC");
+      write(anywhere, { accounts: [{ name: "a", projects: ["*"] }] });
+      assert.equal(anywhere.unavailable(), null);
+      // The plugin as installed before hosts lists existed needs "host"; a shared list carries both.
+      assert.deepEqual(parseConfig({ host: "OLD", hosts: ["A", "B"], accounts: [] }).hosts, ["A", "B"], "hosts wins over host");
+    }));
+
+  it("give each project the accounts that list it, scratch to the rest, and pick up edits without a restart", () =>
     withHome(() => {
       const store = new AccountsStore(() => {}, "agent-pc");
-      write(store, { host: "AGENT-PC", accounts: [{ name: "one", projects: ["Work App", "Work App *"] }, { name: "two", projects: ["Work App"] }] });
+      write(store, { hosts: ["AGENT-PC"], accounts: [{ name: "one", projects: ["Work App", "Work App *"] }, { name: "two", projects: ["Work App"] }] });
       assert.equal(store.unavailable(), null);
       assert.deepEqual(store.forProject("Work App").map((a) => a.name), ["one", "two"]);
       assert.deepEqual(store.forProject("work app 2").map((a) => a.name), ["one"]);
-      assert.deepEqual(store.forProject("Other"), [], "projects no list names get nothing");
+      assert.deepEqual(store.forProject("Other"), [SCRATCH], "projects no list names get the login-less scratch profile");
+      assert.deepEqual(store.all().map((a) => a.name), ["one", "two"], "scratch isn't one of the accounts");
       assert.equal(store.maxTabsPerSite(), 3);
-      write(store, { host: "AGENT-PC", maxTabsPerSite: 5, accounts: [{ name: "only", projects: ["Other"] }] });
+      write(store, { hosts: ["AGENT-PC"], maxTabsPerSite: 5, accounts: [{ name: "only", projects: ["Other"] }] });
       assert.deepEqual(store.forProject("Other").map((a) => a.name), ["only"]);
       assert.equal(store.maxTabsPerSite(), 5);
     }));
 
-  it("give every project nothing, with a reason, when the file is broken", () =>
+  it("give every project only the scratch profile, with a reason, when the file is broken", () =>
     withHome(() => {
       const store = new AccountsStore(() => {}, "AGENT-PC");
       write(store, "{ not json");
-      assert.deepEqual(store.forProject("Work App"), []);
-      assert.ok(store.unavailable());
+      assert.deepEqual(store.forProject("Work App"), [SCRATCH], "never the accounts");
+      assert.equal(store.unavailable(), null);
+      assert.match(store.problem() ?? "", /can't be used/);
     }));
 
   it("match project names with * wildcards, ignoring case", () => {
@@ -96,9 +114,15 @@ describe("Agent Chrome accounts", () => {
     assert.equal(projectMatches("WorkApp", ["Work App *"]), false, "a pattern doesn't match more than it says");
   });
 
-  it("refuse a missing host, unsafe names, duplicates and bad colours", () => {
-    assert.throws(() => parseConfig({ accounts: [] }), /host/);
-    assert.throws(() => parseConfig({ host: "X", maxTabsPerSite: 0, accounts: [] }), /maxTabsPerSite/);
+  it("refuse bad hosts, unsafe names, duplicates, bad colours and sites, and an account called scratch", () => {
+    assert.equal(parseConfig({ accounts: [] }).hosts, null);
+    assert.throws(() => parseConfig({ hosts: [], accounts: [] }), /hosts/);
+    assert.throws(() => parseConfig({ hosts: "X", accounts: [] }), /hosts/);
+    assert.throws(() => parseConfig({ host: "", accounts: [] }), /host/);
+    assert.throws(() => parseConfig({ hosts: ["X"], maxTabsPerSite: 0, accounts: [] }), /maxTabsPerSite/);
+    assert.throws(() => parseAccounts([{ name: "scratch" }]), /login-less/);
+    assert.throws(() => parseAccounts([{ name: "a", sites: ["https://x.com/"] }]), /host names/);
+    assert.deepEqual(parseAccounts([{ name: "a", sites: ["App.Example.com"] }])[0].sites, ["app.example.com"]);
     assert.throws(() => parseAccounts([{ name: "../evil" }]), /lowercase/);
     assert.throws(() => parseAccounts([{ name: "a" }, { name: "a" }]), /twice/);
     assert.throws(() => parseAccounts([{ name: "a", color: "red" }]), /color/);
@@ -108,7 +132,7 @@ describe("Agent Chrome accounts", () => {
   it("ship only a placeholder example in the repo", () => {
     const example = JSON.parse(readFileSync(join(__dirname, "..", "agent-chrome.accounts.example.json"), "utf8"));
     const config = parseConfig(example);
-    assert.equal(config.host, "MY-AGENT-PC");
+    assert.deepEqual(config.hosts, ["MY-AGENT-PC", "MY-OTHER-PC"]);
     assert.deepEqual(config.accounts.map((a) => a.name), ["work-alice", "work-bob", "personal"]);
   });
 });
@@ -263,8 +287,25 @@ describe("Agent Chrome windows", () => {
         calls.push("find");
         return info && { ...info };
       },
-      async restore() {
-        calls.push("restore");
+      async info() {
+        calls.push("info");
+        return info && { ...info };
+      },
+      async pidOf() {
+        return 1;
+      },
+      async windowsOf() {
+        return [];
+      },
+      async foreground() {
+        return { hwnd: 1, pid: 1, tick: 0 };
+      },
+      async settle() {
+        calls.push("settle");
+        return { tookForeground: false, gaveBack: false };
+      },
+      async restore(_hwnd, quiet) {
+        calls.push(quiet ? "restore quietly" : "restore");
         if (restores && info) info = { ...info, minimized: false };
         return { minimized: info?.minimized ?? true };
       },
@@ -298,6 +339,15 @@ describe("Agent Chrome windows", () => {
   it("say so when the window has been closed", async () => {
     const { control } = fakeWindows(null);
     await assert.rejects(readyWindow(control, "Agent Chrome - x"), /isn't open/);
+  });
+
+  it("with focus never, are restored without activating them, and never brought forward", async () => {
+    const { control, calls } = fakeWindows({ minimized: true });
+    const info = await quietWindow(control, 7);
+    assert.equal(info?.minimized, false);
+    assert.deepEqual(calls, ["info", "restore quietly", "info"]);
+    assert.equal(await quietWindow(fakeWindows(null).control, 7), null, "a closed window is null, not an error");
+    await assert.rejects(quietWindow(fakeWindows({ minimized: true }, false).control, 7), /wouldn't restore/);
   });
 
   it("are found by the real Windows helper", { skip: process.platform !== "win32" }, async () => {
@@ -463,16 +513,33 @@ describe("Agent Chrome tools (headless)", () => {
 
   const refOf = (snapshot: string, pattern: RegExp) => snapshot.split("\n").find((line) => pattern.test(line))?.match(/\[ref=(e\d+)\]/)?.[1];
 
-  it("only offer a project the accounts that list it", async () => {
+  it("only offer a project the accounts that list it, and scratch to a project none lists", async () => {
     const none = await call("Project C", "list_accounts");
-    assert.equal(none.isError, true);
-    assert.match(none.text, /No Agent Chrome account lists the "Project C" project/);
+    assert.equal(none.isError, false, none.text);
+    assert.match(none.text, /scratch/);
+    assert.doesNotMatch(none.text, /alpha|beta/);
+    assert.equal((await call("Project C", "use_account", { account: "alpha" })).isError, true);
     const b = await call("Project B", "list_accounts");
     assert.match(b.text, /alpha/);
     assert.doesNotMatch(b.text, /beta/);
     const refused = await call("Project B", "use_account", { account: "beta" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /can't use an account called "beta"/);
+  });
+
+  it("give scratch a wiped profile each start, and never autofill a login there", async () => {
+    mkdirSync(join(home, "Profiles", "scratch"), { recursive: true });
+    writeFileSync(join(home, "Profiles", "scratch", "left-over"), "x");
+    const opened = await call("Project C", "new_page", { url: siteUrl + "/login" });
+    assert.equal(opened.isError, false, opened.text);
+    assert.equal(existsSync(join(home, "Profiles", "scratch", "left-over")), false);
+    const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+    const snapshot = (await call("Project C", "take_snapshot", { pageId })).text;
+    const refused = await call("Project C", "autofill_login", { pageId, uid: refOf(snapshot, /textbox "Email"/) });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /scratch profile never holds logins/);
+    const health = await call("Project C", "account_health");
+    assert.match(health.text, /only has the scratch profile/);
   });
 
   it("need an account when a project has several and none is current", async () => {

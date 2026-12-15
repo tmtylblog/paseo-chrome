@@ -25,6 +25,14 @@ const DEFAULTS: Settings = {
 const FLAGS = ["restrictToOwnTabs", "askBeforeRiskyTools", "newProjectsEnabled"] as const;
 
 /**
+ * One-time changes already made to the settings file, so each happens once and the user's later
+ * choices stick. "everyday-chrome-off" (2026-12-14): agents use Agent Chrome, so the everyday
+ * Chrome is switched off for every project and for new ones; the user can switch it back on per
+ * project in the extension.
+ */
+const MIGRATIONS = ["everyday-chrome-off"] as const;
+
+/**
  * Settings kept in `<paseo home>/real-chrome/settings.json`. They're read from memory on every
  * request, so a change from the extension applies to running agents straight away.
  *
@@ -35,12 +43,25 @@ export class SettingsStore {
   private readonly file: string;
   private flags: Omit<Settings, "projects">;
   private projects: Map<string, boolean>;
+  private migrations: string[] = [];
 
   constructor(home: string) {
     this.file = join(home, "real-chrome", "settings.json");
     const { projects, ...flags } = this.load();
     this.flags = flags;
     this.projects = new Map(projects);
+    this.migrate();
+  }
+
+  private migrate(): void {
+    const pending = MIGRATIONS.filter((name) => !this.migrations.includes(name));
+    if (!pending.length) return;
+    if (pending.includes("everyday-chrome-off")) {
+      for (const project of this.projects.keys()) this.projects.set(project, false);
+      this.flags.newProjectsEnabled = false;
+    }
+    this.migrations.push(...pending);
+    if (existsSync(this.file) || this.projects.size) this.save();
   }
 
   get(): Settings {
@@ -84,6 +105,7 @@ export class SettingsStore {
       for (const flag of FLAGS) {
         if (typeof raw[flag] === "boolean") flags[flag] = raw[flag] as boolean;
       }
+      if (Array.isArray(raw.migrations)) this.migrations = raw.migrations.filter((m): m is string => typeof m === "string");
       const projects =
         raw.projects && typeof raw.projects === "object"
           ? Object.entries(raw.projects as Record<string, unknown>).filter(
@@ -100,7 +122,7 @@ export class SettingsStore {
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true });
     const temp = `${this.file}.tmp`;
-    writeFileSync(temp, JSON.stringify(this.get(), null, 2) + "\n", { mode: 0o600 });
+    writeFileSync(temp, JSON.stringify({ ...this.get(), migrations: this.migrations }, null, 2) + "\n", { mode: 0o600 });
     renameSync(temp, this.file);
   }
 }
