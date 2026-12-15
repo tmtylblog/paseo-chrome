@@ -6,9 +6,11 @@ import { toolError } from "../tab-ownership";
 import type { Account, AccountsStore } from "./accounts";
 import type { AccountBrowsers, TrackedPage } from "./browsers";
 import { challengeMessage, detectChallenge } from "./challenge";
-import type { HumanInput } from "./input";
+import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport } from "./health";
+import type { HumanInput, WindowRef } from "./input";
 import { windowTitle } from "./launch";
 import { siteOf, type Pacing } from "./pacing";
+import type { PcSettings } from "./pc-settings";
 
 type Args = Record<string, unknown>;
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -33,11 +35,23 @@ const schema = (properties: Record<string, unknown>, required: string[] = []): T
 });
 
 export const AGENT_CHROME_TOOLS: ToolDef[] = [
-  { name: "list_accounts", description: "List the Agent Chrome accounts this project may use, which are open, and which one is current.", inputSchema: schema({}) },
+  {
+    name: "list_accounts",
+    description:
+      "List the Agent Chrome accounts this project may use, which are open, and which one is current. Use Agent Chrome for all web work. A project no account lists gets \"scratch\": a Chrome with no logins, wiped every time it starts. Never sign in to anything in scratch.",
+    inputSchema: schema({}),
+  },
   {
     name: "use_account",
-    description: "Make an account current for this project and open its window if it isn't open. Each account is its own Chrome profile with its own logins.",
+    description:
+      "Make an account current for this project and open its window if it isn't open. Each account is its own Chrome profile with its own logins; \"scratch\" has none and must never be signed in to.",
     inputSchema: schema({ account: { type: "string", description: "Account name from list_accounts." } }, ["account"]),
+  },
+  {
+    name: "account_health",
+    description:
+      "Read-only: whether this project's Agent Chrome accounts still look signed in to their key sites on this PC, judged from cookie names and expiry dates (never values). A profile that's open is shown from its last daily check. Use it when a site unexpectedly asks you to sign in, then tell the user which account needs signing in again.",
+    inputSchema: schema({ account: { ...account, description: "Only this account." } }),
   },
   { name: "list_pages", description: "List the open tabs this project can use, with their account.", inputSchema: schema({ account: { ...account, description: "Only list this account's tabs." } }) },
   {
@@ -80,7 +94,7 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   {
     name: "autofill_login",
     description:
-      "Sign in with 1Password: clicks into the login field and presses 1Password's autofill shortcut, so 1Password fills the username and password. Passwords are never typed. If nothing gets filled (1Password locked, or no login saved for this site), stop and ask the user.",
+      "Sign in with 1Password: clicks into the login field and presses 1Password's autofill shortcut, so 1Password fills the username and password. Passwords are never typed. If nothing gets filled (1Password locked, or no login saved for this site), stop and ask the user. Not available in the scratch profile, which never holds logins.",
     inputSchema: schema({ pageId, uid: { ...uid, description: "The username, email or password field's ref from take_snapshot." } }, ["pageId", "uid"]),
   },
   {
@@ -170,7 +184,12 @@ export interface ToolDeps {
   input: HumanInput;
   settings: SettingsStore;
   pacing: Pacing;
+  /** This PC's own settings (focus mode). */
+  pc?: PcSettings;
 }
+
+const SCRATCH_NO_LOGINS =
+  "The scratch profile never holds logins, so there's nothing to sign in with. If this task needs a login, stop and ask the user to add this project to one of their Agent Chrome accounts.";
 
 /**
  * Runs one Agent Chrome tool for an agent in `project`. A project only reaches the accounts whose
@@ -198,12 +217,12 @@ export class AgentChromeTools {
     const unavailable = this.deps.accounts.unavailable();
     if (unavailable) throw new Error(`Agent Chrome isn't available here: ${unavailable}.`);
     const allowed = this.deps.accounts.forProject(project);
-    if (allowed.length === 0) {
-      throw new Error(`No Agent Chrome account lists the "${project}" project. The user can ask for it to be added to an account in ${this.deps.accounts.file}.`);
-    }
+    if (allowed.length === 0) throw new Error(`Agent Chrome has no profile for the "${project}" project.`);
     switch (name) {
       case "list_accounts":
         return text(this.describeAccounts(allowed, project));
+      case "account_health":
+        return text(this.health(allowed, typeof args.account === "string" && args.account ? this.pick(allowed, args.account, project, true) : null));
       case "use_account": {
         const chosen = this.pick(allowed, args.account, project, true);
         this.current.set(project, chosen.name);
@@ -235,6 +254,7 @@ export class AgentChromeTools {
     const tracked = this.page(args.pageId, allowed, project);
     const { page } = tracked;
     const title = windowTitle(tracked.account);
+    const win: WindowRef = { title, hwnd: tracked.hwnd };
     const withWindow = <T>(fn: () => Promise<T>) => this.deps.browsers.exclusive(tracked.account, fn);
     // Input at a person's pace, and never on a bot check: that's for the user to solve.
     const act = <T>(fn: () => Promise<T>) =>
@@ -278,7 +298,7 @@ export class AgentChromeTools {
       }
       case "take_screenshot": {
         // A minimised window has nothing to capture.
-        await withWindow(() => this.deps.input.focus(page, title));
+        await withWindow(() => this.deps.input.focus(page, win));
         // Only what's on screen: capturing beyond the viewport resizes the page, which sites notice.
         const view = (await page.evaluate("({ width: innerWidth, height: innerHeight })")) as { width: number; height: number };
         let clip: { x: number; y: number; width: number; height: number } | undefined;
@@ -298,10 +318,10 @@ export class AgentChromeTools {
         return [{ type: "image", data: image.toString("base64"), mimeType: "image/png" }];
       }
       case "click":
-        await act(() => this.deps.input.click(page, title, this.element(tracked, args.uid), { clickCount: args.dblClick ? 2 : 1 }));
+        await act(() => this.deps.input.click(page, win, this.element(tracked, args.uid), { clickCount: args.dblClick ? 2 : 1 }));
         return text(`Clicked ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
       case "hover":
-        await act(() => this.deps.input.hover(page, title, this.element(tracked, args.uid)));
+        await act(() => this.deps.input.hover(page, win, this.element(tracked, args.uid)));
         return text(`The mouse is over ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
       case "fill": {
         const element = this.element(tracked, args.uid);
@@ -312,19 +332,19 @@ export class AgentChromeTools {
           // Clicking would open Chrome's own dropdown, which pages can't see into, so point at it and
           // choose the option directly.
           await act(async () => {
-            await this.deps.input.hover(page, title, element);
+            await this.deps.input.hover(page, win, element);
             await element.selectOption(value);
           });
           return text(`Chose "${value}" in ${args.uid}.`);
         }
         const typos = !args.exact && field.prose && looksLikeProse(value);
         await act(async () => {
-          await this.deps.input.click(page, title, element);
+          await this.deps.input.click(page, win, element);
           if (tracked.dialog) return;
-          await this.deps.input.press(page, title, "Control+A");
+          await this.deps.input.press(page, win, "Control+A");
           if (tracked.dialog) return;
-          if (value) await this.deps.input.type(page, title, value, { typos });
-          else await this.deps.input.press(page, title, "Delete");
+          if (value) await this.deps.input.type(page, win, value, { typos });
+          else await this.deps.input.press(page, win, "Delete");
         });
         return text(`Filled ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
       }
@@ -334,17 +354,23 @@ export class AgentChromeTools {
         if (field.password) throw new Error(NO_PASSWORDS);
         const typos = !args.exact && field.prose && looksLikeProse(value);
         await act(async () => {
-          await this.deps.input.type(page, title, value, { typos });
-          if (typeof args.submitKey === "string" && args.submitKey && !tracked.dialog) await this.deps.input.press(page, title, args.submitKey);
+          await this.deps.input.type(page, win, value, { typos });
+          if (typeof args.submitKey === "string" && args.submitKey && !tracked.dialog) await this.deps.input.press(page, win, args.submitKey);
         });
         return text(`Typed into tab ${tracked.id}.${dialogNote(tracked)}`);
       }
       case "autofill_login": {
+        if (allowed.find((a) => a.name === tracked.account)?.scratch) throw new Error(SCRATCH_NO_LOGINS);
+        if (this.deps.pc?.focusNever()) {
+          throw new Error(
+            "On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Stop and ask the user to sign in in that window themselves.",
+          );
+        }
         const element = this.element(tracked, args.uid);
         await act(async () => {
-          await this.deps.input.click(page, title, element);
+          await this.deps.input.click(page, win, element);
           if (tracked.dialog) return;
-          await this.deps.input.shortcut(page, title, AUTOFILL_SHORTCUT);
+          await this.deps.input.shortcut(page, win, AUTOFILL_SHORTCUT);
         });
         // 1Password fills a moment after the shortcut.
         await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -353,12 +379,12 @@ export class AgentChromeTools {
         );
       }
       case "press_key":
-        await act(() => this.deps.input.press(page, title, String(args.key)));
+        await act(() => this.deps.input.press(page, win, String(args.key)));
         return text(`Pressed ${args.key} in tab ${tracked.id}.${dialogNote(tracked)}`);
       case "scroll": {
         const deltaY = Number(args.deltaY);
         if (!Number.isFinite(deltaY) || deltaY === 0) throw new Error("deltaY must be a non-zero number of pixels.");
-        await act(() => this.deps.input.scroll(page, title, deltaY, args.uid ? this.element(tracked, args.uid) : undefined));
+        await act(() => this.deps.input.scroll(page, win, deltaY, args.uid ? this.element(tracked, args.uid) : undefined));
         return text(`Scrolled tab ${tracked.id}.${dialogNote(tracked)}`);
       }
       case "wait_for":
@@ -406,8 +432,24 @@ export class AgentChromeTools {
    */
   private async navigate(tracked: TrackedPage, go: () => Promise<unknown>): Promise<void> {
     await go();
-    await this.deps.input.focus(tracked.page, windowTitle(tracked.account));
+    await this.deps.input.loaded(tracked.page, { title: windowTitle(tracked.account), hwnd: tracked.hwnd });
     this.deps.pacing.loaded(tracked.page);
+  }
+
+  /** account_health: a live check of closed profiles, and the last daily check for open ones. */
+  private health(allowed: Account[], only: Account | null): string {
+    const accounts = (only ? [only] : allowed).filter((a) => !a.scratch);
+    if (!accounts.length) return "This project only has the scratch profile, which never holds logins, so there's nothing to check.";
+    const sqlite = loadSqlite();
+    const last = readReport(localHealthFile());
+    const lines = accounts.map((account) => {
+      const open = this.deps.browsers.isOpen(account.name);
+      if (!sqlite) return describeHealth(account.name, last?.profiles?.[account.name] ?? { state: "error", error: "this Node.js can't read cookie databases" });
+      const health = checkProfile(account, { sqlite, isOpen: open });
+      const previous = last?.profiles?.[account.name];
+      return describeHealth(account.name, health.state === "open" && previous?.sites ? { ...previous, state: "open" } : health);
+    });
+    return `## Agent Chrome sign-ins on this PC\nFrom cookie names and expiry dates only. "signed out" means the site has cookies but no live sign-in cookie.\n${lines.join("\n")}`;
   }
 
   /** A warning to add to a reply when the tab is showing a bot check. */
@@ -455,7 +497,18 @@ export class AgentChromeTools {
     const lines = allowed.map(
       (a) => `- ${a.name}${a.name === current ? " (current)" : ""}: ${this.deps.browsers.isOpen(a.name) ? "open" : "not open yet"}, window "${windowTitle(a.name)}"`,
     );
-    return `## Agent Chrome accounts for ${project}\n${lines.join("\n")}`;
+    const notes: string[] = [];
+    if (allowed.some((a) => a.scratch)) {
+      notes.push(
+        "scratch is a Chrome with no logins, shared by projects no account lists and wiped every time it starts. Never sign in to anything there or enter personal details; if a task needs a login, ask the user to add this project to an account.",
+      );
+    }
+    const problem = this.deps.accounts.problem();
+    if (problem) notes.push(`The accounts file has a problem, so only scratch is available: ${problem}.`);
+    if (this.deps.pc?.focusNever()) {
+      notes.push("On this PC Agent Chrome never comes to the front: each tab opens in its own background window, and autofill_login isn't available.");
+    }
+    return `## Agent Chrome accounts for ${project}\n${lines.join("\n")}${notes.length ? `\n\n${notes.join("\n")}` : ""}`;
   }
 
   private describePages(allowed: Account[], project: string, only?: string): string {

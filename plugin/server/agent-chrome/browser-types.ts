@@ -60,9 +60,16 @@ interface Mouse {
 
 type NavigationOptions = { timeout?: number; waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit" };
 
+/** A raw DevTools session (Playwright's CDPSession). */
+export interface CDPSession {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  detach(): Promise<void>;
+}
+
 export interface Page {
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
+  context(): BrowserContext;
   url(): string;
   title(): Promise<string>;
   isClosed(): boolean;
@@ -91,6 +98,9 @@ export interface Page {
 export interface BrowserContext {
   pages(): Page[];
   newPage(): Promise<Page>;
+  /** Takes a Page; typed loosely so Patchright's own context still fits this interface. */
+  newCDPSession(page: object): Promise<CDPSession>;
+  waitForEvent(event: "page", options?: { timeout?: number }): Promise<Page>;
   close(): Promise<void>;
   on(event: "page", listener: (page: Page) => void): unknown;
   on(event: "close", listener: () => void): unknown;

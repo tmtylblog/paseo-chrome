@@ -33,7 +33,7 @@ export function withMergedAgentChrome(chrome: Handle, agentChrome: Handle, avail
     const extra = AGENT_CHROME_TOOLS.map((tool) => ({
       ...tool,
       name: MERGED_PREFIX + tool.name,
-      description: `Agent Chrome (a separate agent-only Chrome, one window per account; start with ${MERGED_PREFIX}list_accounts): ${tool.description}`,
+      description: `Agent Chrome (use it for all web work, rather than the chrome tools: a separate agent-only Chrome, one window per account; start with ${MERGED_PREFIX}list_accounts): ${tool.description}`,
     }));
     return { ...reply, result: { ...result, tools: [...result.tools, ...extra] } };
   };

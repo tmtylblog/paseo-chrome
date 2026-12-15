@@ -6,8 +6,16 @@ export const WINDOW_HELPER_SCRIPT = String.raw`
 #   find     { title }            the visible top-level window with exactly this title: its handle,
 #                                 whether it's minimised, its DPI, and the screen position of its
 #                                 page area (Chrome's render widget), all in physical pixels
-#   restore  { hwnd }             un-minimise
+#   info     { hwnd }             the same for a window handle, or null if it has closed
+#   pidOf    { title }            the process that owns the window with exactly this title, or null
+#   windowsOf { pid }             handles of the process's visible top-level Chrome windows
+#   restore  { hwnd, quiet }      un-minimise; with quiet, without activating it
 #   activate { hwnd }             bring to the front with keyboard focus
+#   foreground {}                 the foreground window, its process, and the time (ms tick)
+#   settle   { pid, previous, since }
+#                                 stop the process's windows flashing in the taskbar, and if one of
+#                                 them has taken the foreground and nobody has touched the keyboard
+#                                 or mouse since tick 'since', give the foreground back to 'previous'
 #   keys     { hwnd, keys }       press a keyboard shortcut as real keyboard input (SendInput), only
 #                                 if the window is in front; keys are virtual-key codes, pressed in
 #                                 order and released in reverse. Browser and extension shortcuts
@@ -45,6 +53,12 @@ public static class AgentWin {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
+  [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")] static extern uint GetWindowProcess(IntPtr h, out uint pid);
+  [StructLayout(LayoutKind.Sequential)] struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags, uCount, dwTimeout; }
+  [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FLASHWINFO f);
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize, dwTime; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+  [DllImport("kernel32.dll")] public static extern uint GetTickCount();
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
@@ -70,6 +84,40 @@ public static class AgentWin {
     var rnd = new Random();
     foreach (var vk in vks) { Key(vk, true); System.Threading.Thread.Sleep(40 + rnd.Next(60)); }
     for (int i = vks.Length - 1; i >= 0; i--) { System.Threading.Thread.Sleep(50 + rnd.Next(70)); Key(vks[i], false); }
+  }
+
+  public static IntPtr Foreground() { return GetForegroundWindow(); }
+
+  public static uint Pid(IntPtr h) { uint pid; GetWindowProcess(h, out pid); return pid; }
+
+  public static bool Shown(IntPtr h) { return IsWindow(h) && IsWindowVisible(h); }
+
+  /** Visible, titled top-level Chrome windows of one process. */
+  public static long[] WindowsOf(uint pid) {
+    var found = new System.Collections.Generic.List<long>();
+    EnumWindows((h, l) => {
+      if (!IsWindowVisible(h) || Pid(h) != pid) return true;
+      var c = new StringBuilder(256);
+      GetClassName(h, c, 256);
+      var t = new StringBuilder(8);
+      if (c.ToString() == "Chrome_WidgetWin_1" && GetWindowText(h, t, 8) > 0) found.Add((long)h);
+      return true;
+    }, IntPtr.Zero);
+    return found.ToArray();
+  }
+
+  public static void StopFlashing(IntPtr h) {
+    var f = new FLASHWINFO { hwnd = h, dwFlags = 0 };
+    f.cbSize = (uint)Marshal.SizeOf(f);
+    FlashWindowEx(ref f);
+  }
+
+  /** True if someone has used the keyboard or mouse since 'since' (a GetTickCount value). */
+  public static bool InputSince(uint since) {
+    var i = new LASTINPUTINFO();
+    i.cbSize = (uint)Marshal.SizeOf(i);
+    GetLastInputInfo(ref i);
+    return unchecked((int)(i.dwTime - since)) > 0;
   }
 
   public static void Init() { SetProcessDpiAwarenessContext((IntPtr)(-4)); timeBeginPeriod(1); }
@@ -160,9 +208,38 @@ while ($true) {
         $origin = [AgentWin]::ContentOrigin($h)
         Reply $id $true @{ hwnd = [int64]$h; minimized = [AgentWin]::IsIconic($h); dpi = [int][AgentWin]::GetDpiForWindow($h); origin = $origin }
       }
+      'info' {
+        $h = [IntPtr][int64]$cmd.hwnd
+        if (-not [AgentWin]::Shown($h)) { Reply $id $true $null; break }
+        Reply $id $true @{ hwnd = [int64]$h; minimized = [AgentWin]::IsIconic($h); dpi = [int][AgentWin]::GetDpiForWindow($h); origin = [AgentWin]::ContentOrigin($h) }
+      }
+      'pidOf' {
+        $h = [AgentWin]::Find([string]$cmd.title)
+        if ($h -eq [IntPtr]::Zero) { Reply $id $true $null } else { Reply $id $true ([int64][AgentWin]::Pid($h)) }
+      }
+      'windowsOf' { Reply $id $true @([AgentWin]::WindowsOf([uint32]$cmd.pid)) }
+      'foreground' {
+        $h = [AgentWin]::Foreground()
+        Reply $id $true @{ hwnd = [int64]$h; pid = [int64][AgentWin]::Pid($h); tick = [int64][AgentWin]::GetTickCount() }
+      }
+      'settle' {
+        $owner = [uint32]$cmd.pid
+        foreach ($w in [AgentWin]::WindowsOf($owner)) { [AgentWin]::StopFlashing([IntPtr]$w) }
+        $fg = [AgentWin]::Foreground()
+        $ours = ($fg -ne [IntPtr]::Zero) -and ([AgentWin]::Pid($fg) -eq $owner)
+        $gaveBack = $false
+        if ($ours -and $cmd.previous) {
+          $prev = [IntPtr][int64]$cmd.previous
+          if ([AgentWin]::Shown($prev) -and [AgentWin]::Pid($prev) -ne $owner -and -not [AgentWin]::InputSince([uint32]$cmd.since)) {
+            $gaveBack = [AgentWin]::Activate($prev)
+          }
+        }
+        Reply $id $true @{ tookForeground = $ours; gaveBack = $gaveBack }
+      }
       'restore' {
         $h = [IntPtr][int64]$cmd.hwnd
-        [AgentWin]::ShowWindow($h, 9) | Out-Null
+        # SW_SHOWNOACTIVATE (4) restores without taking the foreground; SW_RESTORE (9) activates.
+        [AgentWin]::ShowWindow($h, $(if ($cmd.quiet) { 4 } else { 9 })) | Out-Null
         Start-Sleep -Milliseconds 300
         Reply $id $true @{ minimized = [AgentWin]::IsIconic($h) }
       }

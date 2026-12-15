@@ -17,11 +17,31 @@ export type MouseStep =
   | { at: number; op: "move" | "down" | "up"; x: number; y: number }
   | { at: number; op: "wheel"; delta: number; x: number; y: number };
 
+/** The foreground window, its process, and the helper's clock (ms), for settle(). */
+export interface Foreground {
+  hwnd: number;
+  pid: number;
+  tick: number;
+}
+
 /** The window chores Agent Chrome needs from the OS. */
 export interface WindowControl {
   find(title: string): Promise<WindowInfo | null>;
-  restore(hwnd: number): Promise<{ minimized: boolean }>;
+  /** The same as find, for a window handle; null once it has closed. */
+  info(hwnd: number): Promise<WindowInfo | null>;
+  /** The process that owns the window with this title. */
+  pidOf(title: string): Promise<number | null>;
+  /** The process's visible top-level Chrome windows. */
+  windowsOf(pid: number): Promise<number[]>;
+  /** Un-minimises; `quiet` does it without activating the window. */
+  restore(hwnd: number, quiet?: boolean): Promise<{ minimized: boolean }>;
   activate(hwnd: number): Promise<void>;
+  foreground(): Promise<Foreground>;
+  /**
+   * Stops the process's windows flashing in the taskbar, and if one of them took the foreground
+   * while nobody touched the keyboard or mouse since `before`, gives it back to `before`'s window.
+   */
+  settle(pid: number, before: Foreground): Promise<{ tookForeground: boolean; gaveBack: boolean }>;
   post(hwnd: number, steps: MouseStep[]): Promise<void>;
   /** Presses a shortcut as real keyboard input; the window must be in front. Virtual-key codes. */
   keys(hwnd: number, keys: number[]): Promise<void>;
@@ -47,8 +67,24 @@ export class PowerShellWindows implements WindowControl {
   find(title: string) {
     return this.send("find", { title }) as Promise<WindowInfo | null>;
   }
-  restore(hwnd: number) {
-    return this.send("restore", { hwnd }) as Promise<{ minimized: boolean }>;
+  info(hwnd: number) {
+    return this.send("info", { hwnd }) as Promise<WindowInfo | null>;
+  }
+  pidOf(title: string) {
+    return this.send("pidOf", { title }) as Promise<number | null>;
+  }
+  async windowsOf(pid: number) {
+    const list = (await this.send("windowsOf", { pid })) as number[] | number | null;
+    return Array.isArray(list) ? list : list == null ? [] : [list];
+  }
+  restore(hwnd: number, quiet = false) {
+    return this.send("restore", { hwnd, quiet }) as Promise<{ minimized: boolean }>;
+  }
+  foreground() {
+    return this.send("foreground", {}) as Promise<Foreground>;
+  }
+  settle(pid: number, before: Foreground) {
+    return this.send("settle", { pid, previous: before.hwnd, since: before.tick }) as Promise<{ tookForeground: boolean; gaveBack: boolean }>;
   }
   async activate(hwnd: number) {
     await this.send("activate", { hwnd });
@@ -132,6 +168,21 @@ export class PowerShellWindows implements WindowControl {
       child.stdin!.write(JSON.stringify({ id, cmd, ...args }) + "\n");
     });
   }
+}
+
+/**
+ * A window for quiet mode (focus "never"): restored if it was minimised, without activating it,
+ * and never brought forward. Null if the window has closed.
+ */
+export async function quietWindow(windows: WindowControl, hwnd: number): Promise<WindowInfo | null> {
+  let info = await windows.info(hwnd);
+  if (!info) return null;
+  if (info.minimized) {
+    const { minimized } = await windows.restore(hwnd, true);
+    if (minimized) throw new Error("Its window is minimised and wouldn't restore. Ask the user to restore it, then try again.");
+    info = (await windows.info(hwnd)) ?? info;
+  }
+  return info;
 }
 
 /**

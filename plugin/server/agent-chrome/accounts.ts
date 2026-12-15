@@ -12,23 +12,38 @@ export interface Account {
    * `*` matches any run of characters, case doesn't matter, and a lone `*` means every project.
    */
   projects: string[];
+  /**
+   * Sites the account is expected to be signed in to, by host name (`app.example.com`), for the
+   * health check. Google, Microsoft, Slack, GitHub and LinkedIn are recognised without listing them.
+   */
+  sites?: string[];
+  /** The login-less profile for projects no account lists (see SCRATCH). */
+  scratch?: boolean;
 }
 
 export interface AgentChromeConfig {
-  /** The one PC Agent Chrome runs on (its computer name). Every other PC leaves it off. */
-  host: string;
+  /** The PCs Agent Chrome runs on (computer names), or null for every PC that has the file. */
+  hosts: string[] | null;
   accounts: Account[];
   /** Most tabs one account may have open on one site at once. */
   maxTabsPerSite: number;
 }
 
+/**
+ * The profile projects get when no account lists them, so they never fall back to the user's own
+ * Chrome. It never holds logins: autofill_login refuses it, agents are told not to sign in, and
+ * the profile is wiped every time its browser starts.
+ */
+export const SCRATCH: Account = Object.freeze({ name: "scratch", color: "#5f6368", projects: ["*"], scratch: true }) as Account;
+
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COLOR = /^#[0-9a-f]{6}$/i;
+const HOST_NAME = /^[a-z0-9.-]+$/i;
 const DEFAULT_MAX_TABS_PER_SITE = 3;
 
 /**
- * Agent Chrome's own folder: `%LOCALAPPDATA%\AgentChrome`, which holds the accounts file and the
- * profiles. Overridable for tests.
+ * Agent Chrome's own folder: `%LOCALAPPDATA%\AgentChrome`, which holds the accounts file, this
+ * PC's settings and the profiles. Overridable for tests.
  */
 export function agentChromeHome(): string {
   if (process.env.AGENT_CHROME_HOME) return process.env.AGENT_CHROME_HOME;
@@ -53,16 +68,22 @@ function escapeRegex(text: string): string {
 }
 
 /**
- * The accounts file, `%LOCALAPPDATA%\AgentChrome\accounts.json`. It's local to the one PC Agent
- * Chrome runs on and never in git (the repo only has a blank example), since it names the user's
- * accounts and projects. Without it, or on any PC other than its `host`, Agent Chrome is off. It's
- * re-read whenever it changes, so an edit applies to the next tool call. A file that can't be read
- * leaves every project without accounts rather than with all of them.
+ * The accounts file, `%LOCALAPPDATA%\AgentChrome\accounts.json`. It isn't in git (the repo only
+ * has a blank example), since it names the user's accounts and projects; each PC keeps its own
+ * copy, which can come from one shared list. Without it, or on a PC its `hosts` list leaves out,
+ * Agent Chrome is off. It's re-read whenever it changes, so an edit applies to the next tool call.
+ *
+ * Projects no account lists get the scratch profile. A file that can't be read gives every project
+ * the scratch profile only, never the accounts.
  */
 export class AccountsStore {
   readonly file: string;
   private cached: { mtimeMs: number; config: AgentChromeConfig } | null = null;
-  private problem: string | null = null;
+  /** Why Agent Chrome is off on this PC, or null. */
+  private off: string | null = null;
+  /** Why the accounts can't be used (scratch still works), or null. */
+  private broken: string | null = null;
+  private lastLogged: string | null = null;
 
   constructor(
     private readonly log: (message: string) => void = () => {},
@@ -74,16 +95,25 @@ export class AccountsStore {
   /** Why Agent Chrome is off on this PC, or null if it's on. */
   unavailable(): string | null {
     this.config();
-    return this.problem;
+    return this.off;
   }
 
+  /** Why the accounts file can't be used, while Agent Chrome stays on with the scratch profile only. */
+  problem(): string | null {
+    this.config();
+    return this.broken;
+  }
+
+  /** The accounts in the file, without the scratch profile. */
   all(): Account[] {
     return this.config()?.accounts ?? [];
   }
 
-  /** Accounts `project`'s agents may use. */
+  /** Accounts `project`'s agents may use: the ones that list it, or the scratch profile. */
   forProject(project: string): Account[] {
-    return this.all().filter((account) => projectMatches(project, account.projects));
+    if (this.unavailable()) return [];
+    const listed = this.all().filter((account) => projectMatches(project, account.projects));
+    return listed.length ? listed : [SCRATCH];
   }
 
   maxTabsPerSite(): number {
@@ -91,12 +121,12 @@ export class AccountsStore {
   }
 
   private config(): AgentChromeConfig | null {
-    if (!existsSync(this.file)) return this.fail(`there's no accounts file (${this.file}), so Agent Chrome is off on this PC`);
+    if (!existsSync(this.file)) return this.fail(`there's no accounts file (${this.file}), so Agent Chrome is off on this PC`, true);
     let mtimeMs: number;
     try {
       mtimeMs = statSync(this.file).mtimeMs;
     } catch (error) {
-      return this.fail(`the accounts file can't be read: ${String(error)}`);
+      return this.fail(`the accounts file can't be read: ${String(error)}`, false);
     }
     if (this.cached?.mtimeMs === mtimeMs) return this.checkHost(this.cached.config);
     try {
@@ -105,42 +135,57 @@ export class AccountsStore {
       return this.checkHost(config);
     } catch (error) {
       this.cached = null;
-      return this.fail(`the accounts file ${this.file} can't be used: ${error instanceof Error ? error.message : String(error)}`);
+      return this.fail(`the accounts file ${this.file} can't be used: ${error instanceof Error ? error.message : String(error)}`, false);
     }
   }
 
   private checkHost(config: AgentChromeConfig): AgentChromeConfig | null {
-    if (config.host.toLowerCase() !== this.computerName.toLowerCase()) {
-      return this.fail(`Agent Chrome runs on ${config.host}, not on this PC (${this.computerName})`);
+    if (config.hosts && !config.hosts.some((host) => host.toLowerCase() === this.computerName.toLowerCase())) {
+      return this.fail(`Agent Chrome runs on ${config.hosts.join(", ")}, not on this PC (${this.computerName})`, true);
     }
-    this.problem = null;
+    this.off = null;
+    this.broken = null;
     return config;
   }
 
-  private fail(reason: string): null {
-    if (this.problem !== reason) this.log(`Agent Chrome: ${reason}`);
-    this.problem = reason;
+  /** `off`: Agent Chrome is off on this PC. Otherwise only the accounts are unusable. */
+  private fail(reason: string, off: boolean): null {
+    if (this.lastLogged !== reason) this.log(`Agent Chrome: ${reason}${off ? "" : "; projects get the scratch profile only"}`);
+    this.lastLogged = reason;
+    this.off = off ? reason : null;
+    this.broken = off ? null : reason;
     return null;
   }
 }
 
 export function parseConfig(raw: unknown): AgentChromeConfig {
-  const { host, accounts, maxTabsPerSite } = (raw ?? {}) as Record<string, unknown>;
-  if (typeof host !== "string" || !host.trim()) throw new Error('"host" must be the computer name Agent Chrome runs on');
+  const { host, hosts, accounts, maxTabsPerSite } = (raw ?? {}) as Record<string, unknown>;
+  let list: string[] | null = null;
+  if (hosts !== undefined) {
+    if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h) => typeof h === "string" && h.trim())) {
+      throw new Error('"hosts" must be a list of the computer names Agent Chrome runs on');
+    }
+    list = hosts.map((h: string) => h.trim());
+  } else if (host !== undefined) {
+    // The older single-PC form.
+    if (typeof host !== "string" || !host.trim()) throw new Error('"host" must be the computer name Agent Chrome runs on');
+    list = [host.trim()];
+  }
   if (maxTabsPerSite !== undefined && !(Number.isInteger(maxTabsPerSite) && (maxTabsPerSite as number) >= 1)) {
     throw new Error('"maxTabsPerSite" must be a whole number of at least 1');
   }
-  return { host: host.trim(), accounts: parseAccounts(accounts), maxTabsPerSite: (maxTabsPerSite as number | undefined) ?? DEFAULT_MAX_TABS_PER_SITE };
+  return { hosts: list, accounts: parseAccounts(accounts), maxTabsPerSite: (maxTabsPerSite as number | undefined) ?? DEFAULT_MAX_TABS_PER_SITE };
 }
 
 export function parseAccounts(list: unknown): Account[] {
   if (!Array.isArray(list)) throw new Error('"accounts" must be a list');
   const seen = new Set<string>();
   return list.map((entry, index) => {
-    const { name, color, projects } = (entry ?? {}) as Record<string, unknown>;
+    const { name, color, projects, sites } = (entry ?? {}) as Record<string, unknown>;
     if (typeof name !== "string" || !NAME.test(name)) {
       throw new Error(`account ${index + 1}: name must be lowercase letters, digits and dashes`);
     }
+    if (name === SCRATCH.name) throw new Error(`"${SCRATCH.name}" is the login-less profile's name; give the account another`);
     if (seen.has(name)) throw new Error(`account "${name}" is listed twice`);
     seen.add(name);
     if (color !== undefined && !(typeof color === "string" && COLOR.test(color))) {
@@ -149,6 +194,14 @@ export function parseAccounts(list: unknown): Account[] {
     if (projects !== undefined && !(Array.isArray(projects) && projects.every((p) => typeof p === "string"))) {
       throw new Error(`account "${name}": projects must be a list of project names`);
     }
-    return { name, color: (color as string | undefined) ?? "#5f6368", projects: (projects as string[] | undefined) ?? [] };
+    if (sites !== undefined && !(Array.isArray(sites) && sites.every((s) => typeof s === "string" && HOST_NAME.test(s)))) {
+      throw new Error(`account "${name}": sites must be a list of host names, such as app.example.com`);
+    }
+    return {
+      name,
+      color: (color as string | undefined) ?? "#5f6368",
+      projects: (projects as string[] | undefined) ?? [],
+      ...(sites ? { sites: (sites as string[]).map((s) => s.toLowerCase()) } : {}),
+    };
   });
 }

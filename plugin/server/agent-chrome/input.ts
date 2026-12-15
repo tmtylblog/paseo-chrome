@@ -1,6 +1,14 @@
-import type { Locator, Page } from "./browser-types";
+import type { CDPSession, Locator, Page } from "./browser-types";
 import { aimAt, clickTiming, movePlan, typePlan, wheelPlan, type Point, type Random } from "./humanize";
-import { readyWindow, type MouseStep, type WindowControl } from "./windows";
+import { quietWindow, readyWindow, type MouseStep, type WindowControl, type WindowInfo } from "./windows";
+
+/** Which window a page is in. */
+export interface WindowRef {
+  /** The account's window title. */
+  title: string;
+  /** The page's own window, when known (with focus "never" each tab opens in a window of its own). */
+  hwnd: number | null;
+}
 
 interface Box {
   x: number;
@@ -20,28 +28,60 @@ interface Mapping {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
+const NOT_SHOWING =
+  "That tab isn't showing: another tab is in front of it in its window, or its window is minimised. On this PC Agent Chrome never brings windows or tabs forward, so work in a tab that's showing (list_pages), or ask the user to switch to it.";
+
 /**
  * Human-looking input for Agent Chrome. With a window to post to (Windows, a visible window), the
  * mouse and wheel go to the account's window as Windows messages along human paths, which Chrome
  * treats exactly like a real mouse; keys go over CDP with a person's rhythm. Without one (headless
  * tests, other platforms), the same plans are played through CDP.
  *
- * Every action first makes the window ready: restored if minimised (or refused if it won't
- * restore), brought to the front, and the tab focused, so the page sees real focus.
+ * Normally every action first makes the window ready: restored if minimised (or refused if it
+ * won't restore), brought to the front, and the tab focused, so the page sees real focus.
+ *
+ * In quiet mode (`quiet()`, the PC's focus "never" setting) nothing is ever brought forward: the
+ * page's own window is restored without activating it if it was minimised, an action on a tab
+ * that isn't showing is refused, and button presses go over CDP, because a posted press makes
+ * Chrome ask Windows for the foreground. The wheel goes over CDP too, because Chrome passes a
+ * posted wheel to whichever window is under the pointer, which may be the user's. Mouse paths are
+ * still posted, which neither activates nor reroutes.
  */
 export class HumanInput {
   private readonly pointer = new WeakMap<Page, Point>();
+  private readonly sessions = new WeakMap<Page, Promise<CDPSession>>();
 
   constructor(
     private readonly windows: WindowControl | null,
     private readonly random: Random = Math.random,
+    private readonly quiet: () => boolean = () => false,
   ) {}
 
-  /** Brings the page's window and tab forward, as a person switching to it would. */
-  async focus(page: Page, title: string): Promise<Mapping | null> {
-    const info = this.windows ? await readyWindow(this.windows, title) : null;
+  /**
+   * Gets the page's window ready for input. Normally that brings the window and tab forward, as a
+   * person switching to it would; in quiet mode it only checks the tab is showing.
+   */
+  async focus(page: Page, win: WindowRef): Promise<Mapping | null> {
+    if (this.quiet()) return this.quietFocus(page, win);
+    const info = this.windows ? await readyWindow(this.windows, win.title) : null;
     await page.bringToFront();
     if (!info) return null;
+    return this.mapping(page, info);
+  }
+
+  /** After a page loads: normally brings it forward so it has real focus; in quiet mode, nothing. */
+  async loaded(page: Page, win: WindowRef): Promise<void> {
+    if (!this.quiet()) await this.focus(page, win);
+  }
+
+  private async quietFocus(page: Page, win: WindowRef): Promise<Mapping | null> {
+    const info = this.windows && win.hwnd ? await quietWindow(this.windows, win.hwnd) : null;
+    if ((await page.evaluate("document.visibilityState")) !== "visible") throw new Error(NOT_SHOWING);
+    // Without its own window (a popup, or no window helper) the plans are played through CDP.
+    return info ? this.mapping(page, info) : null;
+  }
+
+  private async mapping(page: Page, info: WindowInfo): Promise<Mapping> {
     // Evaluated in Patchright's isolated world, which the page can't see.
     const geo = (await page.evaluate(
       "({ dpr: devicePixelRatio, screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight })",
@@ -61,31 +101,31 @@ export class HumanInput {
     return { hwnd: info.hwnd, origin, scale: geo.dpr };
   }
 
-  async click(page: Page, title: string, locator: Locator, { clickCount = 1 } = {}): Promise<void> {
+  async click(page: Page, win: WindowRef, locator: Locator, { clickCount = 1 } = {}): Promise<void> {
     return stopOnDialog(async () => {
-      const mapping = await this.focus(page, title);
+      const mapping = await this.focus(page, win);
       const box = await this.reveal(page, locator, mapping);
       const target = aimAt(box, this.random);
       await this.moveTo(page, mapping, target, Math.min(box.width, box.height));
       for (let i = 0; i < clickCount; i++) {
         const { before, hold } = clickTiming(this.random);
-        await this.buttons(page, mapping, i === 0 ? before : 70 + this.random() * 60, hold);
+        await this.buttons(page, mapping, i === 0 ? before : 70 + this.random() * 60, hold, i + 1);
       }
     });
   }
 
-  async hover(page: Page, title: string, locator: Locator): Promise<void> {
+  async hover(page: Page, win: WindowRef, locator: Locator): Promise<void> {
     return stopOnDialog(async () => {
-      const mapping = await this.focus(page, title);
+      const mapping = await this.focus(page, win);
       const box = await this.reveal(page, locator, mapping);
       await this.moveTo(page, mapping, aimAt(box, this.random), Math.min(box.width, box.height));
     });
   }
 
   /** Scrolls by about `deltaY` CSS pixels (positive is down) with the wheel, over `locator` if given. */
-  async scroll(page: Page, title: string, deltaY: number, locator?: Locator): Promise<void> {
+  async scroll(page: Page, win: WindowRef, deltaY: number, locator?: Locator): Promise<void> {
     return stopOnDialog(async () => {
-      const mapping = await this.focus(page, title);
+      const mapping = await this.focus(page, win);
       if (locator) {
         const box = await this.reveal(page, locator, mapping);
         await this.moveTo(page, mapping, aimAt(box, this.random), Math.min(box.width, box.height));
@@ -98,9 +138,9 @@ export class HumanInput {
   }
 
   /** Types into whatever has focus, with a person's rhythm, and with `typos` the odd slip put right. */
-  async type(page: Page, title: string, text: string, { typos = false } = {}): Promise<void> {
+  async type(page: Page, win: WindowRef, text: string, { typos = false } = {}): Promise<void> {
     return stopOnDialog(async () => {
-      await this.focus(page, title);
+      await this.focus(page, win);
       await this.playKeys(page, typePlan(text, { typos, random: this.random }));
     });
   }
@@ -109,16 +149,21 @@ export class HumanInput {
    * Presses a browser or extension shortcut (virtual-key codes) as real keyboard input. Those only
    * answer real input, not keys sent to the page. Needs the account's window, so not in headless.
    */
-  async shortcut(page: Page, title: string, keys: number[]): Promise<void> {
+  async shortcut(page: Page, win: WindowRef, keys: number[]): Promise<void> {
+    if (this.quiet()) {
+      throw new Error(
+        "On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Stop and ask the user to sign in in that window themselves.",
+      );
+    }
     if (!this.windows) throw new Error("This needs Agent Chrome's own window on Windows.");
-    const mapping = await this.focus(page, title);
+    const mapping = await this.focus(page, win);
     await this.windows.keys(mapping!.hwnd, keys);
   }
 
   /** Presses a key or combination such as `Enter` or `Control+A`, holding it like a person. */
-  async press(page: Page, title: string, combo: string): Promise<void> {
+  async press(page: Page, win: WindowRef, combo: string): Promise<void> {
     return stopOnDialog(async () => {
-      await this.focus(page, title);
+      await this.focus(page, win);
       const keys = combo.split("+").map((key) => key.trim()).filter(Boolean);
       for (const key of keys) {
         await this.cdp(page, () => page.keyboard.down(key));
@@ -178,13 +223,23 @@ export class HumanInput {
     this.pointer.set(page, target);
   }
 
-  private async buttons(page: Page, mapping: Mapping | null, before: number, hold: number): Promise<void> {
-    if (mapping) {
+  private async buttons(page: Page, mapping: Mapping | null, before: number, hold: number, clickCount: number): Promise<void> {
+    if (mapping && !this.quiet()) {
       const { x, y } = this.screenPoint(page, mapping);
       await this.windows!.post(mapping.hwnd, [
         { at: before, op: "down", x, y },
         { at: before + hold, op: "up", x, y },
       ]);
+    } else if (mapping) {
+      // Quiet mode: the pointer got here by posted moves, but a posted press would make Chrome
+      // take the foreground, so the press and release go over CDP at the same spot.
+      const at = this.pointer.get(page) ?? { x: 400, y: 300 };
+      const session = await this.session(page);
+      const event = { x: at.x, y: at.y, button: "left", clickCount };
+      await sleep(before);
+      await this.cdp(page, () => session.send("Input.dispatchMouseEvent", { type: "mousePressed", buttons: 1, ...event }));
+      await sleep(hold);
+      await this.cdp(page, () => session.send("Input.dispatchMouseEvent", { type: "mouseReleased", buttons: 0, ...event }));
     } else {
       await sleep(before);
       await this.cdp(page, () => page.mouse.down());
@@ -195,7 +250,19 @@ export class HumanInput {
 
   private async wheel(page: Page, mapping: Mapping | null, deltaY: number): Promise<void> {
     const plan = wheelPlan(deltaY, this.random);
-    if (mapping) {
+    if (mapping && this.quiet()) {
+      // Quiet mode: Chrome hands a wheel message to whatever window is under the pointer, so a
+      // posted wheel would scroll the user's window instead of a covered one. CDP it is.
+      const at = this.pointer.get(page) ?? { x: 400, y: 300 };
+      const session = await this.session(page);
+      const start = Date.now();
+      for (const s of plan) {
+        await sleep(s.at - (Date.now() - start));
+        await this.cdp(page, () =>
+          session.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: 0, deltaY: s.delta > 0 ? -100 : 100 }),
+        );
+      }
+    } else if (mapping) {
       const { x, y } = this.screenPoint(page, mapping);
       const steps: MouseStep[] = plan.map((s) => ({ at: s.at, op: "wheel", delta: s.delta, x, y }));
       await this.windows!.post(mapping.hwnd, steps);
@@ -228,6 +295,16 @@ export class HumanInput {
         },
       );
     });
+  }
+
+  private session(page: Page): Promise<CDPSession> {
+    let session = this.sessions.get(page);
+    if (!session) {
+      session = page.context().newCDPSession(page);
+      this.sessions.set(page, session);
+      session.catch(() => this.sessions.delete(page));
+    }
+    return session;
   }
 
   /** Where the pointer is, in screen pixels. */
