@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { AGENT_CHROME_SERVER_NAME, RISKY_TOOLS, withAgentChrome } from "../server/agent-config";
 import { AccountsStore, parseAccounts, parseConfig, projectMatches, SCRATCH } from "../server/agent-chrome/accounts";
-import { AccountBrowsers } from "../server/agent-chrome/browsers";
+import { AccountBrowsers, isBlank } from "../server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
 import { movePlan, typePlan, wheelPlan } from "../server/agent-chrome/humanize";
 import { HumanInput } from "../server/agent-chrome/input";
@@ -470,6 +470,7 @@ describe("Agent Chrome tools (headless)", () => {
         "/opener": `<title>opener</title><a href="/popup-target" target="_blank">Open popup</a>`,
         "/login": `<title>login</title><input aria-label="Email" autocomplete="username"><input aria-label="Password" type="password"><textarea aria-label="Notes"></textarea>`,
         "/turnstile": `<title>Just a moment...</title><p>Checking your browser</p><button>Continue</button>`,
+        "/alert-on-load": `<title>alert on load</title><script>alert("loaded")</script>`,
         "/cookie": `<title>cookie</title><p id="c"></p><script>document.getElementById("c").textContent = "cookie:" + document.cookie</script>`,
       };
       response.end(pages[url.pathname] ?? `<title>home</title>home`);
@@ -610,12 +611,41 @@ describe("Agent Chrome tools (headless)", () => {
     }
   });
 
-  it("close the startup tab (it carries Chrome's flag warning) and keep one fresh tab open", async () => {
-    const context = await browsers.context({ name: "gamma", color: "#000000", projects: [] });
-    const pages = context.pages();
-    assert.equal(pages.length, 1, "only the fresh tab is left");
-    assert.equal(pages[0].url(), "about:blank");
-    assert.equal(pages[0].isClosed(), false);
+  it("start a browser with the agent's page as its only tab: no start-up tab (it carries Chrome's flag warning), no blank tab", async () => {
+    const gamma = { name: "gamma", color: "#000000", projects: [] };
+    const first = await browsers.newPage(gamma, "Project A", siteUrl + "/form");
+    await first.page.waitForLoadState("domcontentloaded");
+    let tabs = (await browsers.tabs("gamma")).map((p) => p.url());
+    assert.deepEqual(tabs, [siteUrl + "/form"]);
+    const second = await browsers.newPage(gamma, "Project A", siteUrl + "/");
+    await second.page.waitForLoadState("domcontentloaded");
+    tabs = (await browsers.tabs("gamma")).map((p) => p.url());
+    assert.deepEqual(tabs.sort(), [siteUrl + "/", siteUrl + "/form"].sort());
+    assert.ok(!tabs.some(isBlank));
+  });
+
+  it("never close a tab: close_page is gone, and refused for sessions that still have it", async () => {
+    assert.ok(!AGENT_CHROME_TOOL_NAMES.includes("close_page"));
+    const pageId = await open("Project A", "/", "alpha");
+    const refused = await call("Project A", "close_page", { pageId });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /never closed by agents: the user closes them/);
+    assert.match((await call("Project A", "list_pages")).text, new RegExp(`^${pageId} `, "m"));
+  });
+
+  it("open a tab whose page opens a dialog while loading, holding the dialog for handle_dialog (or dismissing it if it came first)", async () => {
+    for (const account of ["alpha", "beta"]) {
+      const started = Date.now();
+      const opened = await call("Project A", "new_page", { url: siteUrl + "/alert-on-load", account });
+      assert.equal(opened.isError, false, opened.text);
+      assert.ok(Date.now() - started < 10_000, "doesn't wait out the timeout");
+      const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+      if (/opened an alert dialog: "loaded"\. Answer it with handle_dialog/.test(opened.text)) {
+        assert.equal((await call("Project A", "handle_dialog", { pageId, action: "accept" })).isError, false);
+      }
+      const snapshot = await call("Project A", "take_snapshot", { pageId });
+      assert.equal(snapshot.isError, false, snapshot.text);
+    }
   });
 
   it("keep each account's logins apart: separate profiles, separate cookies", async () => {
@@ -669,12 +699,31 @@ describe("Agent Chrome tools (headless)", () => {
     assert.ok(read.text.includes('"someone@example.com"'), read.text);
   });
 
-  it("limit how many tabs an account has open on one site", async () => {
-    writeAccounts(1);
+  it("at the per-site tab limit, reuse the project's stalest tab there instead of closing one, or refuse if it has none", async () => {
+    writeFileSync(
+      join(home, "accounts.json"),
+      JSON.stringify({ hosts: [hostname()], maxTabsPerSite: 2, accounts: [{ name: "delta", projects: ["Project D", "Project E"] }] }),
+    );
+    utimesSync(join(home, "accounts.json"), new Date(), new Date(Date.now() + Math.random() * 100000));
     try {
-      const { isError, text } = await call("Project A", "new_page", { url: siteUrl + "/", account: "alpha" });
-      assert.equal(isError, true);
-      assert.match(text, /alpha already has \d+ tabs open on 127\.0\.0\.1, the most allowed/);
+      const chosen = await call("Project D", "use_account", { account: "delta" });
+      assert.match(chosen.text, /opens with your first new_page/);
+      assert.equal(browsers.isOpen("delta"), false, "use_account doesn't open a window with a blank tab");
+      const older = Number(/Opened tab (\d+)/.exec((await call("Project D", "new_page", { url: siteUrl + "/form" })).text)![1]);
+      const newer = Number(/Opened tab (\d+)/.exec((await call("Project D", "new_page", { url: siteUrl + "/" })).text)![1]);
+      await call("Project D", "take_snapshot", { pageId: newer });
+      const before = (await browsers.tabs("delta")).length;
+      const reused = await call("Project D", "new_page", { url: siteUrl + "/cookie" });
+      assert.equal(reused.isError, false, reused.text);
+      assert.match(reused.text, new RegExp(`delta already has 2 tabs open on 127\\.0\\.0\\.1, the most allowed, so your least recently used tab there, tab ${older} \\(was .*/form\\), now shows the new page\\. No tab was closed`));
+      const tabs = await browsers.tabs("delta");
+      assert.equal(tabs.length, before, "no tab opened or closed");
+      assert.ok(tabs.some((p) => p.url() === siteUrl + "/cookie"));
+      assert.ok(!tabs.some((p) => isBlank(p.url())));
+      const refused = await call("Project E", "new_page", { url: siteUrl + "/" });
+      assert.equal(refused.isError, true);
+      assert.match(refused.text, /none of them is this project's to reuse\. Agents never close tabs, so ask the user to close one/);
+      assert.equal((await browsers.tabs("delta")).length, before);
     } finally {
       writeAccounts(20);
     }

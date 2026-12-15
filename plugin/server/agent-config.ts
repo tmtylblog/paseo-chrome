@@ -18,7 +18,7 @@ export const RISKY_TOOLS = new Set(["evaluate_script", "upload_file"]);
 const OTHER_BROWSERS = "Paseo's browser_* tools, Playwright, Claude in Chrome, or launching a separate browser";
 
 const CHROME_RULES = `- Open your own tabs with new_page and pass their pageId to page tools. Your tabs are put in a tab group named after this project. Don't navigate, type into or close tabs you didn't open unless the user asks. If the user has limited agents to their own tabs, other tabs are hidden from you and calls on them are refused.
-- Close the tabs you opened when you're done, unless the user wants to see them.
+- Close the tabs you opened in this Chrome when you're done, unless the user wants to see them.
 - These are the user's real accounts. Don't post, send messages, buy, delete, accept invitations or change account settings unless the user explicitly asked for that action.`;
 
 /** For agents with only the chrome tools: a PC where Agent Chrome is off. */
@@ -84,7 +84,8 @@ function agentChromeGuidance(options: { accounts: string[]; scratch: boolean; fo
 Use the \`${AGENT_CHROME_SERVER_NAME}\` MCP tools for all web browsing, page inspection and browser automation. They drive Agent Chrome: a separate Chrome that only agents use, with one window per account. Don't use other browser tools (${OTHER_BROWSERS}), or the user's everyday Chrome, unless the user asks for one. ${which}
 
 - Call list_accounts, then use_account (or pass account to new_page). Several accounts can be open at once, each in its own window, so you can work as two logins side by side.
-- Open your own tabs with new_page. Read pages with take_snapshot and act on its refs (uid). click, fill, type_text, scroll and press_key move the mouse, pause and type like a person, so they take a moment; they also wait while a page settles and while you'd be reading it. Use fill and type_text's exact option for codes, URLs, emails and numbers.
+- Open your own tabs with new_page; each opens straight at its page. Leave your tabs open when you're done: the user closes Agent Chrome tabs themselves (it helps them tell the windows apart), so there's no tool to close one. Reuse a tab you opened with navigate_page rather than opening more than you need.
+- Read pages with take_snapshot and act on its refs (uid). click, fill, type_text, scroll and press_key move the mouse, pause and type like a person, so they take a moment; they also wait while a page settles and while you'd be reading it. Use fill and type_text's exact option for codes, URLs, emails and numbers.
 - Sign in only with autofill_login, which has 1Password fill the login. Never type a password. If 1Password doesn't fill it, or a site that should be signed in asks you to sign in, stop and ask the user (account_health shows which sign-ins have lapsed).
 - If a page shows a CAPTCHA or another bot check, stop and ask the user to solve it in that account's window, then carry on. Never try to solve it and never use a CAPTCHA-solving service.
 - Screenshots show only what's on screen; scroll to see more. evaluate_script runs in an isolated world: it sees the page's DOM but not its JavaScript variables. Console messages aren't available.
