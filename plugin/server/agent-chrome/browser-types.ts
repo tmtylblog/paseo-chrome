@@ -39,6 +39,8 @@ export interface Dialog {
   message(): string;
   accept(promptText?: string): Promise<void>;
   dismiss(): Promise<void>;
+  /** The page that opened it. */
+  page(): Page | null;
 }
 
 export interface Frame {
@@ -74,6 +76,7 @@ export interface Page {
   title(): Promise<string>;
   isClosed(): boolean;
   goto(url: string, options?: NavigationOptions): Promise<unknown>;
+  waitForLoadState(state?: "load" | "domcontentloaded" | "networkidle", options?: { timeout?: number }): Promise<void>;
   goBack(options?: NavigationOptions): Promise<unknown>;
   goForward(options?: NavigationOptions): Promise<unknown>;
   reload(options?: NavigationOptions): Promise<unknown>;
@@ -103,6 +106,7 @@ export interface BrowserContext {
   waitForEvent(event: "page", options?: { timeout?: number }): Promise<Page>;
   close(): Promise<void>;
   on(event: "page", listener: (page: Page) => void): unknown;
+  on(event: "dialog", listener: (dialog: Dialog) => void): unknown;
   on(event: "close", listener: () => void): unknown;
 }
 

@@ -44,7 +44,7 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   {
     name: "use_account",
     description:
-      "Make an account current for this project and open its window if it isn't open. Each account is its own Chrome profile with its own logins; \"scratch\" has none and must never be signed in to.",
+      "Make an account current for this project. Its window opens with the first new_page in it. Each account is its own Chrome profile with its own logins; \"scratch\" has none and must never be signed in to.",
     inputSchema: schema({ account: { type: "string", description: "Account name from list_accounts." } }, ["account"]),
   },
   {
@@ -56,10 +56,10 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   { name: "list_pages", description: "List the open tabs this project can use, with their account.", inputSchema: schema({ account: { ...account, description: "Only list this account's tabs." } }) },
   {
     name: "new_page",
-    description: "Open a new tab in an account's window and load a URL.",
+    description:
+      "Open a new tab in an account's window, straight at a URL. Tabs stay open when you're done: the user closes them, so there's no tool to close one. If the account already has the most tabs allowed on that site, your project's least recently used tab there is reused for the new page instead.",
     inputSchema: schema({ url: { type: "string", description: "http, https, data: or about:blank URL." }, account, timeout }, ["url"]),
   },
-  { name: "close_page", description: "Close a tab.", inputSchema: schema({ pageId }, ["pageId"]) },
   {
     name: "navigate_page",
     description: "Go to a URL, or back, forward, or reload.",
@@ -188,6 +188,10 @@ export interface ToolDeps {
   pc?: PcSettings;
 }
 
+/** Agent Chrome never closes a tab: the user closes them, which helps them tell the windows apart. */
+export const TABS_STAY_OPEN =
+  "Agent Chrome tabs are never closed by agents: the user closes them. Leave this tab open and carry on; reuse it with navigate_page if you need another page.";
+
 const SCRATCH_NO_LOGINS =
   "The scratch profile never holds logins, so there's nothing to sign in with. If this task needs a login, stop and ask the user to add this project to one of their Agent Chrome accounts.";
 
@@ -226,9 +230,12 @@ export class AgentChromeTools {
       case "use_account": {
         const chosen = this.pick(allowed, args.account, project, true);
         this.current.set(project, chosen.name);
-        await this.deps.browsers.context(chosen);
-        return text(`Using ${chosen.name}. Its window is "${windowTitle(chosen.name)}".\n\n${this.describePages(allowed, project, chosen.name)}`);
+        const opens = this.deps.browsers.isOpen(chosen.name) ? "" : " It opens with your first new_page.";
+        return text(`Using ${chosen.name}. Its window is "${windowTitle(chosen.name)}".${opens}\n\n${this.describePages(allowed, project, chosen.name)}`);
       }
+      case "close_page":
+        // Gone from the tool list; refused for sessions that still have it.
+        throw new Error(TABS_STAY_OPEN);
       case "list_pages":
         return text(this.describePages(allowed, project, typeof args.account === "string" ? this.pick(allowed, args.account, project, true).name : undefined));
       case "new_page": {
@@ -236,15 +243,32 @@ export class AgentChromeTools {
         const chosen = this.pick(allowed, args.account, project, false);
         const site = siteOf(url);
         const max = this.deps.accounts.maxTabsPerSite();
-        const onSite = site ? this.deps.browsers.list().filter((p) => p.account === chosen.name && siteOf(p.page.url()) === site).length : 0;
-        if (site && onSite >= max) {
-          throw new Error(`${chosen.name} already has ${onSite} tabs open on ${site}, the most allowed. Reuse one with navigate_page, or close one with close_page.`);
+        const onSite = site ? this.deps.browsers.list().filter((p) => p.account === chosen.name && siteOf(p.page.url()) === site) : [];
+        if (site && onSite.length >= max) {
+          // Tabs are never closed, so at the limit the project's own stalest tab on the site takes
+          // the new page; if the project has none there, it's for the user to close one.
+          const reuse = onSite.filter((p) => p.owner === project && !p.dialog).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+          if (!reuse) {
+            throw new Error(
+              `${chosen.name} already has ${onSite.length} tabs open on ${site}, the most allowed, and none of them is this project's to reuse. Agents never close tabs, so ask the user to close one, or work in a tab you have with navigate_page.`,
+            );
+          }
+          const was = reuse.page.url();
+          reuse.lastUsed = Date.now();
+          await this.deps.browsers.exclusive(chosen.name, () =>
+            this.navigate(reuse, () => reuse.page.goto(url, { timeout: timeoutOf(args), waitUntil: "domcontentloaded" })),
+          );
+          return text(
+            `${chosen.name} already has ${onSite.length} tabs open on ${site}, the most allowed, so your least recently used tab there, tab ${reuse.id} (was ${was}), now shows the new page. No tab was closed.${await this.challengeNote(reuse)}\n\n${this.describePages(allowed, project)}`,
+          );
         }
-        const tracked = await this.deps.browsers.newPage(chosen, project);
+        const tracked = await this.deps.browsers.newPage(chosen, project, url);
+        // A dialog the page opens while loading holds up loading until handle_dialog answers it.
         await this.deps.browsers.exclusive(chosen.name, async () => {
-          await this.navigate(tracked, () => tracked.page.goto(url, { timeout: timeoutOf(args), waitUntil: "domcontentloaded" }));
+          await this.navigate(tracked, () => untilDialog(tracked, tracked.page.waitForLoadState("domcontentloaded", { timeout: timeoutOf(args) })));
         });
-        return text(`Opened tab ${tracked.id} in ${chosen.name}.${await this.challengeNote(tracked)}\n\n${this.describePages(allowed, project)}`);
+        const note = tracked.dialog ? dialogNote(tracked) : await this.challengeNote(tracked);
+        return text(`Opened tab ${tracked.id} in ${chosen.name}.${note}\n\n${this.describePages(allowed, project)}`);
       }
       case "list_console_messages":
       case "get_console_message":
@@ -273,9 +297,6 @@ export class AgentChromeTools {
     }
 
     switch (name) {
-      case "close_page":
-        await page.close();
-        return text(`Closed tab ${tracked.id}.\n\n${this.describePages(allowed, project)}`);
       case "navigate_page": {
         const type = args.type ?? "url";
         const opts = { timeout: timeoutOf(args), waitUntil: "domcontentloaded" as const };
@@ -479,6 +500,7 @@ export class AgentChromeTools {
     if (!tracked || !visible) {
       throw new Error(`Tab ${id} isn't one this project can use. Open your own with new_page, or call list_pages.`);
     }
+    tracked.lastUsed = Date.now();
     return tracked;
   }
 
@@ -528,6 +550,20 @@ function conciseError(error: unknown): string {
 }
 
 /** Tells the agent about a dialog its action opened, which it must answer before anything else. */
+/** Waits for `loading`, or stops waiting as soon as the page is held up by a dialog. */
+async function untilDialog(tracked: TrackedPage, loading: Promise<unknown>): Promise<void> {
+  let stop = false;
+  const dialog = (async () => {
+    while (!stop && !tracked.dialog) await new Promise((resolve) => setTimeout(resolve, 100));
+  })();
+  try {
+    await Promise.race([loading, dialog]);
+  } finally {
+    stop = true;
+    loading.catch(() => undefined);
+  }
+}
+
 function dialogNote(tracked: TrackedPage): string {
   const dialog = tracked.dialog;
   return dialog ? `\nThe page opened ${withArticle(dialog.type())} dialog: "${dialog.message()}". Answer it with handle_dialog.` : "";

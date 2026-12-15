@@ -10,7 +10,7 @@ import { after, before, describe, it } from "node:test";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "../server/agent-chrome/tools";
 import { withAgentChrome, withRealChrome } from "../server/agent-config";
 import { AccountsStore, type Account } from "../server/agent-chrome/accounts";
-import { AccountBrowsers } from "../server/agent-chrome/browsers";
+import { AccountBrowsers, isBlank } from "../server/agent-chrome/browsers";
 import type { Page } from "../server/agent-chrome/browser-types";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
 import { checkProfile, describeHealth, healthReport, judgeSites, loadSqlite } from "../server/agent-chrome/health";
@@ -376,9 +376,19 @@ describe("Agent Chrome tools with focus never (headless)", () => {
     assert.match(listed.text, /never comes to the front/);
   });
 
+  it("open every tab straight at its page, leave no blank tab, and never close one", async () => {
+    for (const path of ["/", "/"]) assert.equal((await call("new_page", { url: siteUrl + path })).isError, false);
+    const tabs = (await browsers.tabs("alpha")).map((p) => p.url());
+    assert.equal(tabs.length, 3, "every tab opened is still there");
+    assert.deepEqual(tabs.filter(isBlank), [], "no blank tabs");
+    assert.equal((await call("close_page", { pageId: 1 })).isError, true);
+    assert.equal((await browsers.tabs("alpha")).length, tabs.length);
+  });
+
   it("refuse autofill_login, which needs keyboard focus", async () => {
-    const opened = await call("new_page", { url: siteUrl + "/" });
-    const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+    const reused = await call("new_page", { url: siteUrl + "/" });
+    assert.match(reused.text, /the most allowed, so your least recently used tab there, tab \d+ .*No tab was closed/, "at the limit of 3 the stalest tab is reused");
+    const pageId = Number(/tab (\d+) \(was/.exec(reused.text)![1]);
     const refused = await call("autofill_login", { pageId, uid: "e1" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /never takes keyboard focus/);

@@ -12,13 +12,17 @@ export interface TrackedPage {
   owner: string | null;
   /** A dialog the page is waiting on, until handle_dialog answers it. */
   dialog: Dialog | null;
-  /** The page's own window, when it was opened in one (focus "never"); null otherwise. */
+  /** The page's own window, when known (focus "never"); null otherwise. */
   hwnd: number | null;
+  /** When a tool last used it (ms), so the per-site tab limit can reuse the stalest one. */
+  lastUsed: number;
 }
 
 interface OpenAccount {
   account: Account;
   context: BrowserContext;
+  /** The tab the browser was started for, until newPage hands it to its caller. */
+  first: { page: Page; hwnd: number | null } | null;
 }
 
 export type Launch = (dir: string, options: ReturnType<typeof launchOptions>) => Promise<BrowserContext>;
@@ -28,19 +32,30 @@ const NEW_WINDOW_WAIT_MS = 3000;
 /** Pages can open popups a moment after an action; look again this much later. */
 const LATE_SETTLE_MS = 1500;
 
+/** A tab with nothing in it: Chrome's start-up tab, or a new-tab page. */
+export function isBlank(url: string): boolean {
+  return /^(about:blank|chrome:\/\/new-?tab(-page)?\/?|chrome-search:\/\/local-ntp\/.*)?$/i.test(url.trim());
+}
+
 /**
  * The account browsers that are open: one Chrome process and window per account, each on its own
- * profile, so several can run side by side. They open on first use and stay open until the daemon
- * stops or someone closes the window.
+ * profile, so several can run side by side. A browser starts with the first page an agent opens in
+ * it, and stays open until the daemon stops or the user closes its windows.
+ *
+ * Tabs are never closed here: the user closes them. Every tab opens straight at its page (never a
+ * blank tab that's then navigated), and Chrome's own blank start-up tab is closed only once the
+ * first real tab exists, so the browser always has at least one real tab and never ends up with
+ * blank ones. Tabs Chrome restores at start-up are left alone.
  *
  * Pages get IDs that are unique across accounts. A page belongs to the project that opened it, and
  * popups belong to whoever owns the page that opened them.
  *
  * In quiet mode (`quiet()`, the PC's focus "never" setting) nothing that makes Chrome ask Windows
- * for the foreground is used: new tabs open as background windows of their own (so each stays
- * showing and needs no tab switching), and after every action the account's windows are kept from
- * flashing in the taskbar and, if one did take the foreground anyway (Chrome starting, or a page's
- * own popup, while nobody was using the PC), the foreground goes straight back.
+ * for the foreground is used: tabs open in the background (the first in the account's own window,
+ * later ones in background windows of their own, so each stays showing and needs no tab switching),
+ * and after every action the account's windows are kept from flashing in the taskbar and, if one did
+ * take the foreground anyway (Chrome starting, or a page's own popup, while nobody was using the
+ * PC), the foreground goes straight back.
  *
  * The scratch profile is deleted every time its browser starts, so it never keeps a login.
  */
@@ -48,6 +63,8 @@ export class AccountBrowsers {
   private readonly open = new Map<string, Promise<OpenAccount>>();
   private readonly pages = new Map<number, TrackedPage>();
   private readonly byPage = new WeakMap<Page, TrackedPage>();
+  /** Dialogs that opened before their page was tracked. */
+  private readonly early = new WeakMap<Page, Dialog>();
   private nextId = 1;
   /** new_page calls in progress per account; the opener-less tab each one opens is tracked by it. */
   private readonly opening = new Map<string, number>();
@@ -67,27 +84,30 @@ export class AccountBrowsers {
     return this.open.has(account);
   }
 
-  /** The account's browser, launched if it isn't running. */
-  async context(account: Account): Promise<BrowserContext> {
-    let opening = this.open.get(account.name);
-    if (!opening) {
-      opening = this.start(account);
-      this.open.set(account.name, opening);
-      opening.catch(() => this.open.delete(account.name));
-    }
-    return (await opening).context;
-  }
-
-  /** Opens a tab in the account's window (in quiet mode, a background window of its own), owned by `owner`. */
-  async newPage(account: Account, owner: string): Promise<TrackedPage> {
-    const context = await this.context(account);
+  /** Opens `url` in a new tab of the account's browser (starting it if needed), owned by `owner`. */
+  async newPage(account: Account, owner: string, url: string): Promise<TrackedPage> {
     this.opening.set(account.name, (this.opening.get(account.name) ?? 0) + 1);
     try {
-      if (!this.quiet()) return this.track(await context.newPage(), account.name, owner);
+      let opening = this.open.get(account.name);
+      if (!opening) {
+        opening = this.start(account, url);
+        this.open.set(account.name, opening);
+        opening.catch(() => this.open.delete(account.name));
+        const started = await opening;
+        const first = started.first;
+        started.first = null;
+        if (first) {
+          const tracked = this.track(first.page, account.name, owner);
+          tracked.hwnd = first.hwnd;
+          return tracked;
+        }
+      }
+      const { context } = await opening;
+      if (!this.quiet()) return this.track(await createTarget(context, { url, background: false }), account.name, owner);
       return await this.exclusive(account.name, async () => {
         const pid = this.pids.get(account.name);
         const known = pid && this.windows ? await this.windows.windowsOf(pid).catch(() => []) : [];
-        const page = await createTarget(context, { url: "about:blank", newWindow: true, background: true });
+        const page = await createTarget(context, { url, newWindow: true, background: true });
         const tracked = this.track(page, account.name, owner);
         tracked.hwnd = pid ? await this.windowOpened(pid, known) : null;
         return tracked;
@@ -108,6 +128,12 @@ export class AccountBrowsers {
 
   list(): TrackedPage[] {
     return [...this.pages.keys()].map((id) => this.get(id)).filter((p): p is TrackedPage => Boolean(p));
+  }
+
+  /** The account's open tabs, as Chrome has them (including any not tracked). */
+  tabs(account: string): Promise<Page[]> {
+    const opening = this.open.get(account);
+    return opening ? opening.then((o) => o.context.pages()) : Promise.resolve([]);
   }
 
   /**
@@ -163,13 +189,15 @@ export class AccountBrowsers {
     return null;
   }
 
+  /** Stops the browsers when the daemon stops. Tabs are otherwise never closed by Agent Chrome. */
   async closeAll(): Promise<void> {
     const all = [...this.open.values()];
     this.open.clear();
     await Promise.all(all.map((opening) => opening.then((o) => o.context.close()).catch(() => undefined)));
   }
 
-  private async start(account: Account): Promise<OpenAccount> {
+  /** Starts the account's browser with `firstUrl` as its first tab. */
+  private async start(account: Account, firstUrl: string): Promise<OpenAccount> {
     const dir = profileDir(account.name);
     if (account.scratch) {
       try {
@@ -193,21 +221,42 @@ export class AccountBrowsers {
       }
       throw new Error(`Agent Chrome couldn't start the ${account.name} browser: ${text.split("\n")[0]}`);
     }
-    // The tab Chrome opens at startup carries the "unsupported command-line flag" bar (see
-    // launchOptions); tabs opened afterwards don't. Open a fresh tab first, so the window stays
-    // open, then close the startup tab before anything loads in it.
+    // Hold every dialog for handle_dialog. Playwright dismisses a dialog nothing listens for, and a
+    // listener on the page itself comes too late for a page that opens one while it first loads,
+    // so the listener is on the whole browser, from the start.
+    context.on("dialog", (dialog) => {
+      const page = dialog.page();
+      if (!page) {
+        // A page that opens a dialog while it first loads doesn't exist for Playwright until the
+        // dialog closes, so there's no tab to hold it on: dismiss it, as Playwright always did.
+        this.log(`Agent Chrome dismissed a ${dialog.type()} dialog a new ${account.name} tab opened while loading`);
+        void dialog.dismiss().catch(() => undefined);
+        return;
+      }
+      const tracked = this.byPage.get(page);
+      if (tracked) tracked.dialog = dialog;
+      else this.early.set(page, dialog);
+    });
+    // Chrome's start-up tab carries the "unsupported command-line flag" bar (see launchOptions);
+    // tabs opened afterwards don't. Open the real first tab next to it, straight at its page (in the
+    // background in quiet mode, since a foreground tab makes Chrome ask for the foreground), and
+    // only then close the blank start-up tab, so the browser is never left without a tab and never
+    // keeps a blank one. Tabs Chrome restored from the last session aren't blank, so they stay.
+    let first: Page;
     try {
       const startup = context.pages();
-      // Quiet mode: a tab opened in the background, since newPage makes Chrome ask for the foreground.
-      if (quiet) await createTarget(context, { url: "about:blank", background: true });
-      else await context.newPage();
-      for (const page of startup) await page.close();
+      first = await createTarget(context, { url: firstUrl, background: quiet });
+      for (const page of startup) if (page !== first && isBlank(page.url())) await page.close();
     } catch (error) {
+      // Nothing real was opened yet, only Chrome's start-up tab.
       await context.close().catch(() => undefined);
-      throw new Error(`Agent Chrome couldn't prepare the ${account.name} window: ${String(error).split("\n")[0]}`);
+      throw new Error(`Agent Chrome couldn't open the first ${account.name} tab: ${String(error).split("\n")[0]}`);
     }
     this.log(`Agent Chrome opened ${account.name}`);
-    const pid = this.windows ? await this.windows.pidOf(windowTitle(account.name)).catch(() => null) : null;
+    const title = windowTitle(account.name);
+    const pid = this.windows ? await this.windows.pidOf(title).catch(() => null) : null;
+    // The first tab is in the account's own window, the one with its name in the title.
+    const main = this.windows ? await this.windows.find(title).catch(() => null) : null;
     if (pid) {
       this.pids.set(account.name, pid);
       if (before) await this.settle(pid, before);
@@ -228,30 +277,27 @@ export class AccountBrowsers {
         this.track(page, account.name, parent?.owner ?? null);
       });
     });
-    // The window opens with a blank tab; it's nobody's.
-    for (const page of context.pages()) this.track(page, account.name, null);
-    return { account, context };
+    // Tabs restored from the last session belong to nobody.
+    for (const page of context.pages()) if (page !== first) this.track(page, account.name, null);
+    return { account, context, first: { page: first, hwnd: main?.hwnd ?? null } };
   }
 
   private track(page: Page, account: string, owner: string | null): TrackedPage {
     const existing = this.byPage.get(page);
     if (existing) return existing;
-    const tracked: TrackedPage = { id: this.nextId++, page, account, owner, dialog: null, hwnd: null };
+    const tracked: TrackedPage = { id: this.nextId++, page, account, owner, dialog: this.early.get(page) ?? null, hwnd: null, lastUsed: Date.now() };
+    this.early.delete(page);
     this.pages.set(tracked.id, tracked);
     this.byPage.set(page, tracked);
-    // With a listener, dialogs wait for handle_dialog instead of being dismissed at once.
-    page.on("dialog", (dialog) => {
-      tracked.dialog = dialog;
-    });
     page.on("close", () => this.pages.delete(tracked.id));
     return tracked;
   }
 }
 
 /**
- * Opens a tab through DevTools' Target.createTarget, which can open it in the background, and
- * returns its page. Playwright's newPage always opens a foreground tab, which makes Chrome ask
- * Windows for the foreground.
+ * Opens a tab straight at `url` through DevTools' Target.createTarget, which can open it in the
+ * background, and returns its page. Playwright's newPage opens a blank foreground tab, which leaves
+ * a blank tab behind if loading fails and makes Chrome ask Windows for the foreground.
  */
 async function createTarget(context: BrowserContext, params: { url: string; newWindow?: boolean; background: boolean }): Promise<Page> {
   const anchor = context.pages().find((page) => !page.isClosed());
