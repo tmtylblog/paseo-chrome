@@ -35,9 +35,10 @@ export async function detectChallenge(page: Page): Promise<string | null> {
   return found ? `a "${found[0]}" check` : null;
 }
 
-export function challengeMessage(tab: number, what: string, windowTitle: string): string {
+export function challengeMessage(tab: number, what: string, windowTitle: string, pc: string): string {
   return (
     `Tab ${tab} is showing a bot check (${what}). Don't try to solve it, and never use a CAPTCHA-solving service. ` +
-    `Stop and ask the user to solve it themselves in the "${windowTitle}" window; when they say it's done, take a snapshot and carry on.`
+    `Stop, call show_window with pageId ${tab} so the window comes to the front, then ask the user in a popup to solve it themselves in the "${windowTitle}" window on ${pc}. ` +
+    `Don't type into the tab while you wait; when they say it's done, take a snapshot and carry on.`
   );
 }

@@ -312,6 +312,10 @@ describe("Agent Chrome windows", () => {
       async activate() {
         calls.push("activate");
       },
+      async present() {
+        calls.push("present");
+        return { title: "", foreground: true, restored: false, maximized: false };
+      },
       async post() {
         calls.push("post");
       },
@@ -737,7 +741,7 @@ describe("Agent Chrome tools (headless)", () => {
     const snapshot = (await call("Project A", "take_snapshot", { pageId })).text;
     const clicked = await call("Project A", "click", { pageId, uid: refOf(snapshot, /button "Continue"/) });
     assert.equal(clicked.isError, true);
-    assert.match(clicked.text, /ask the user to solve it themselves in the "Agent Chrome - alpha" window/);
+    assert.match(clicked.text, /ask the user in a popup to solve it themselves in the "Agent Chrome - alpha" window/);
   });
 
   it("take screenshots of what's visible only", async () => {

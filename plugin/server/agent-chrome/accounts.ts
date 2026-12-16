@@ -27,6 +27,12 @@ export interface AgentChromeConfig {
   accounts: Account[];
   /** Most tabs one account may have open on one site at once. */
   maxTabsPerSite: number;
+  /**
+   * Projects whose new agents keep Paseo's built-in browser_* tools (patterns as in
+   * Account.projects). Everywhere else Agent Chrome runs they're taken away from Claude agents,
+   * since that browser's tabs are hidden from the user.
+   */
+  paseoBrowserProjects: string[];
 }
 
 /**
@@ -116,6 +122,11 @@ export class AccountsStore {
     return listed.length ? listed : [SCRATCH];
   }
 
+  /** Whether new agents in `project` keep Paseo's built-in browser tools (see paseoBrowserProjects). */
+  allowsPaseoBrowser(project: string): boolean {
+    return projectMatches(project, this.config()?.paseoBrowserProjects ?? []);
+  }
+
   maxTabsPerSite(): number {
     return this.config()?.maxTabsPerSite ?? DEFAULT_MAX_TABS_PER_SITE;
   }
@@ -159,7 +170,7 @@ export class AccountsStore {
 }
 
 export function parseConfig(raw: unknown): AgentChromeConfig {
-  const { host, hosts, accounts, maxTabsPerSite } = (raw ?? {}) as Record<string, unknown>;
+  const { host, hosts, accounts, maxTabsPerSite, paseoBrowserProjects } = (raw ?? {}) as Record<string, unknown>;
   let list: string[] | null = null;
   if (hosts !== undefined) {
     if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h) => typeof h === "string" && h.trim())) {
@@ -174,7 +185,15 @@ export function parseConfig(raw: unknown): AgentChromeConfig {
   if (maxTabsPerSite !== undefined && !(Number.isInteger(maxTabsPerSite) && (maxTabsPerSite as number) >= 1)) {
     throw new Error('"maxTabsPerSite" must be a whole number of at least 1');
   }
-  return { hosts: list, accounts: parseAccounts(accounts), maxTabsPerSite: (maxTabsPerSite as number | undefined) ?? DEFAULT_MAX_TABS_PER_SITE };
+  if (paseoBrowserProjects !== undefined && !(Array.isArray(paseoBrowserProjects) && paseoBrowserProjects.every((p) => typeof p === "string"))) {
+    throw new Error('"paseoBrowserProjects" must be a list of project names');
+  }
+  return {
+    hosts: list,
+    accounts: parseAccounts(accounts),
+    maxTabsPerSite: (maxTabsPerSite as number | undefined) ?? DEFAULT_MAX_TABS_PER_SITE,
+    paseoBrowserProjects: (paseoBrowserProjects as string[] | undefined) ?? [],
+  };
 }
 
 export function parseAccounts(list: unknown): Account[] {
