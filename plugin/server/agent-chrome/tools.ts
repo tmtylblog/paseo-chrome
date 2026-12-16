@@ -9,7 +9,7 @@ import { challengeMessage, detectChallenge } from "./challenge";
 import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport } from "./health";
 import type { HumanInput, WindowRef } from "./input";
 import { pcName, windowTitle } from "./launch";
-import { siteOf, type Pacing } from "./pacing";
+import type { Pacing } from "./pacing";
 import type { PcSettings } from "./pc-settings";
 
 type Args = Record<string, unknown>;
@@ -252,27 +252,7 @@ export class AgentChromeTools {
       case "new_page": {
         const url = checkUrl(args.url);
         const chosen = this.pick(allowed, args.account, project, false);
-        const site = siteOf(url);
-        const max = this.deps.accounts.maxTabsPerSite();
-        const onSite = site ? this.deps.browsers.list().filter((p) => p.account === chosen.name && siteOf(p.page.url()) === site) : [];
-        if (site && onSite.length >= max) {
-          // Tabs are never closed, so at the limit the project's own stalest tab on the site takes
-          // the new page; if the project has none there, it's for the user to close one.
-          const reuse = onSite.filter((p) => p.owner === project && !p.dialog && !p.handoff).sort((a, b) => a.lastUsed - b.lastUsed)[0];
-          if (!reuse) {
-            throw new Error(
-              `${chosen.name} already has ${onSite.length} tabs open on ${site}, the most allowed, and none of them is this project's to reuse. Agents never close tabs, so ask the user to close one, or work in a tab you have with navigate_page.`,
-            );
-          }
-          const was = reuse.page.url();
-          reuse.lastUsed = Date.now();
-          await this.deps.browsers.exclusive(chosen.name, () =>
-            this.navigate(reuse, () => reuse.page.goto(url, { timeout: timeoutOf(args), waitUntil: "domcontentloaded" })),
-          );
-          return text(
-            `${chosen.name} already has ${onSite.length} tabs open on ${site}, the most allowed, so your least recently used tab there, tab ${reuse.id} (was ${was}), now shows the new page. No tab was closed.${await this.challengeNote(reuse)}\n\n${this.describePages(allowed, project)}`,
-          );
-        }
+        // Always a new tab in the account's one window; there's no tab limit.
         const tracked = await this.deps.browsers.newPage(chosen, project, url);
         // A dialog the page opens while loading holds up loading until handle_dialog answers it.
         await this.deps.browsers.exclusive(chosen.name, async () => {
@@ -321,7 +301,7 @@ export class AgentChromeTools {
     const tracked = this.page(args.pageId, allowed, project);
     const { page } = tracked;
     const title = windowTitle(tracked.account);
-    const win: WindowRef = { title, hwnd: tracked.hwnd };
+    const win = this.windowRef(tracked);
     const withWindow = <T>(fn: () => Promise<T>) => this.deps.browsers.exclusive(tracked.account, fn);
     // Input at a person's pace, and never on a bot check: that's for the user to solve.
     const act = <T>(fn: () => Promise<T>) =>
@@ -500,8 +480,13 @@ export class AgentChromeTools {
    */
   private async navigate(tracked: TrackedPage, go: () => Promise<unknown>): Promise<void> {
     await go();
-    await this.deps.input.loaded(tracked.page, { title: windowTitle(tracked.account), hwnd: tracked.hwnd });
+    await this.deps.input.loaded(tracked.page, this.windowRef(tracked));
     this.deps.pacing.loaded(tracked.page);
+  }
+
+  /** Where the tab's input goes, and how focus "never" switches to it. */
+  private windowRef(tracked: TrackedPage): WindowRef {
+    return { title: windowTitle(tracked.account), hwnd: tracked.hwnd, show: () => this.deps.browsers.showTab(tracked) };
   }
 
   /** account_health: a live check of closed profiles, and the last daily check for open ones. */
@@ -575,7 +560,7 @@ export class AgentChromeTools {
     const problem = this.deps.accounts.problem();
     if (problem) notes.push(`The accounts file has a problem, so only scratch is available: ${problem}.`);
     if (this.deps.pc?.focusNever()) {
-      notes.push("On this PC Agent Chrome never comes to the front: each tab opens in its own background window, and autofill_login isn't available.");
+      notes.push("On this PC Agent Chrome never comes to the front: tabs open in the account's window without bringing it forward, and autofill_login isn't available.");
     }
     return `## Agent Chrome accounts for ${project}\n${lines.join("\n")}${notes.length ? `\n\n${notes.join("\n")}` : ""}`;
   }

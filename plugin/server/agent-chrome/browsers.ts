@@ -1,7 +1,9 @@
 import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { BrowserContext, Dialog, Page } from "./browser-types";
-import { profileDir, type Account } from "./accounts";
+import { agentChromeHome, profileDir, type Account } from "./accounts";
 import { launchOptions, seedProfile, windowTitle } from "./launch";
+import { TabHelper, writeTabHelper } from "./tab-helper";
 import type { Foreground, Presented, WindowControl } from "./windows";
 
 export interface TrackedPage {
@@ -12,9 +14,9 @@ export interface TrackedPage {
   owner: string | null;
   /** A dialog the page is waiting on, until handle_dialog answers it. */
   dialog: Dialog | null;
-  /** The page's own window, when known (focus "never"); null otherwise. */
+  /** The account's window it's a tab of, when known; null for popups and when it can't be found. */
   hwnd: number | null;
-  /** When a tool last used it (ms), so the per-site tab limit can reuse the stalest one. */
+  /** When a tool last used it (ms), so show_window can pick the project's latest tab. */
   lastUsed: number;
   /**
    * Handed to the user with show_window: input and navigation are refused until the agent reads
@@ -27,13 +29,16 @@ interface OpenAccount {
   account: Account;
   context: BrowserContext;
   /** The tab the browser was started for, until newPage hands it to its caller. */
-  first: { page: Page; hwnd: number | null } | null;
+  first: Page | null;
+  /** The account's one window: Chrome's id for it (new tabs go there) and its Windows handle. */
+  windowId: number | null;
+  hwnd: number | null;
+  /** Switches tabs without bringing the window forward (focus "never"); null if it didn't load. */
+  helper: TabHelper | null;
 }
 
 export type Launch = (dir: string, options: ReturnType<typeof launchOptions>) => Promise<BrowserContext>;
 
-/** How long to look for the window a new tab opened in. */
-const NEW_WINDOW_WAIT_MS = 3000;
 /** Pages can open popups a moment after an action; look again this much later. */
 const LATE_SETTLE_MS = 1500;
 
@@ -43,9 +48,13 @@ export function isBlank(url: string): boolean {
 }
 
 /**
- * The account browsers that are open: one Chrome process and window per account, each on its own
+ * The account browsers that are open: one Chrome process and ONE window per account, each on its own
  * profile, so several can run side by side. A browser starts with the first page an agent opens in
- * it, and stays open until the daemon stops or the user closes its windows.
+ * it, and stays open until the daemon stops or the user closes its window. Every later page, from
+ * any agent or project using the account, opens as a new tab in that same window; agents sharing an
+ * account share its browser. There's no limit on tabs. A browser isn't started for a profile that
+ * another Chrome already has open (its sign-in shortcut, say): Chrome would refuse it anyway, after
+ * handing the launch to that Chrome.
  *
  * Tabs are never closed here: the user closes them. Every tab opens straight at its page (never a
  * blank tab that's then navigated), and Chrome's own blank start-up tab is closed only once the
@@ -56,8 +65,8 @@ export function isBlank(url: string): boolean {
  * popups belong to whoever owns the page that opened them.
  *
  * In quiet mode (`quiet()`, the PC's focus "never" setting) nothing that makes Chrome ask Windows
- * for the foreground is used: tabs open in the background (the first in the account's own window,
- * later ones in background windows of their own, so each stays showing and needs no tab switching),
+ * for the foreground is used: tabs open in the background in the account's window and are made the
+ * showing tab by the tab helper (tab-helper.ts), which switches tabs without activating the window,
  * and after every action the account's windows are kept from flashing in the taskbar and, if one did
  * take the foreground anyway (Chrome starting, or a page's own popup, while nobody was using the
  * PC), the foreground goes straight back.
@@ -99,7 +108,7 @@ export class AccountBrowsers {
   async show(tracked: TrackedPage): Promise<Presented> {
     if (!this.windows) throw new Error("Showing a window is only possible on Windows.");
     this.shownAt.set(tracked.account, Date.now());
-    // Makes it the window's showing tab (in focus "never" each tab has a window of its own anyway).
+    // Makes it the window's showing tab.
     await tracked.page.bringToFront();
     let hwnd = tracked.hwnd && (await this.windows.info(tracked.hwnd)) ? tracked.hwnd : null;
     if (!hwnd) hwnd = (await this.windows.find(windowTitle(tracked.account)))?.hwnd ?? null;
@@ -122,19 +131,21 @@ export class AccountBrowsers {
         const first = started.first;
         started.first = null;
         if (first) {
-          const tracked = this.track(first.page, account.name, owner);
-          tracked.hwnd = first.hwnd;
+          const tracked = this.track(first, account.name, owner);
+          tracked.hwnd = started.hwnd;
           return tracked;
         }
       }
-      const { context } = await opening;
-      if (!this.quiet()) return this.track(await createTarget(context, { url, background: false }), account.name, owner);
+      const open = await opening;
       return await this.exclusive(account.name, async () => {
-        const pid = this.pids.get(account.name);
-        const known = pid && this.windows ? await this.windows.windowsOf(pid).catch(() => []) : [];
-        const page = await createTarget(context, { url, newWindow: true, background: true });
+        // A new tab in the account's one window. In quiet mode it opens in the background (a
+        // foreground tab makes Chrome ask Windows for the foreground) and the tab helper then makes
+        // it the showing tab.
+        const quiet = this.quiet();
+        const page = await this.openTab(open, url, quiet);
         const tracked = this.track(page, account.name, owner);
-        tracked.hwnd = pid ? await this.windowOpened(pid, known) : null;
+        tracked.hwnd = open.hwnd;
+        if (quiet && !(await this.showTab(tracked))) this.log(`Agent Chrome couldn't switch ${account.name} to its new tab without bringing the window forward`);
         return tracked;
       });
     } finally {
@@ -153,6 +164,42 @@ export class AccountBrowsers {
 
   list(): TrackedPage[] {
     return [...this.pages.keys()].map((id) => this.get(id)).filter((p): p is TrackedPage => Boolean(p));
+  }
+
+  /**
+   * Makes the tab its window's showing tab without bringing the window forward (the tab helper), so
+   * focus "never" can act in it. True once it's showing.
+   */
+  async showTab(tracked: TrackedPage): Promise<boolean> {
+    if (await isShowing(tracked.page)) return true;
+    const open = await this.open.get(tracked.account)?.catch(() => null);
+    if (!open?.helper) return false;
+    try {
+      await open.helper.show(tracked.page);
+    } catch (error) {
+      this.log(`Agent Chrome's tab helper couldn't switch tabs: ${String(error).split("\n")[0]}`);
+      return false;
+    }
+    for (let waited = 0; waited < 1000; waited += 50) {
+      if (await isShowing(tracked.page)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  }
+
+  /** A new tab in the account's window, straight at `url`. */
+  private async openTab(open: OpenAccount, url: string, background: boolean): Promise<Page> {
+    if (open.windowId !== null) {
+      try {
+        return await createTarget(open.context, { url, background, windowId: open.windowId });
+      } catch (error) {
+        // The window was closed by hand while another of the browser's windows stayed open: use
+        // whichever window Chrome picks from now on.
+        this.log(`Agent Chrome's ${open.account.name} window is gone (${String(error).split("\n")[0]}); opening in another of its windows`);
+        open.windowId = null;
+      }
+    }
+    return createTarget(open.context, { url, background });
   }
 
   /** The account's open tabs, as Chrome has them (including any not tracked). */
@@ -205,19 +252,6 @@ export class AccountBrowsers {
     }
   }
 
-  /** The window a new tab opened in: the account's one window that wasn't there before. */
-  private async windowOpened(pid: number, known: number[]): Promise<number | null> {
-    const deadline = Date.now() + NEW_WINDOW_WAIT_MS;
-    while (Date.now() < deadline) {
-      const added = (await this.windows!.windowsOf(pid).catch(() => [])).filter((hwnd) => !known.includes(hwnd));
-      if (added.length === 1) return added[0];
-      if (added.length > 1) return null;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    this.log("Agent Chrome couldn't find the window a new tab opened in; its input goes over DevTools");
-    return null;
-  }
-
   /** Stops the browsers when the daemon stops. Tabs are otherwise never closed by Agent Chrome. */
   async closeAll(): Promise<void> {
     const all = [...this.open.values()];
@@ -228,6 +262,9 @@ export class AccountBrowsers {
   /** Starts the account's browser with `firstUrl` as its first tab. */
   private async start(account: Account, firstUrl: string): Promise<OpenAccount> {
     const dir = profileDir(account.name);
+    // Chrome refuses a profile another Chrome has open, after handing the launch to that Chrome;
+    // don't start it at all.
+    if (this.windows?.inUse && (await this.windows.inUse(dir).catch(() => false))) throw new Error(alreadyOpen(account.name));
     if (account.scratch) {
       try {
         rmSync(dir, { recursive: true, force: true });
@@ -245,9 +282,7 @@ export class AccountBrowsers {
     } catch (error) {
       const text = String(error);
       if (/existing browser session|ProcessSingleton|user data directory is already in use|Target page, context or browser has been closed/i.test(text)) {
-        throw new Error(
-          `The ${account.name} profile is already open in a Chrome window Agent Chrome didn't start (for example from its shortcut, to sign in). Close every "${windowTitle(account.name)}" window, then try again.`,
-        );
+        throw new Error(alreadyOpen(account.name));
       }
       throw new Error(`Agent Chrome couldn't start the ${account.name} browser: ${text.split("\n")[0]}`);
     }
@@ -283,9 +318,16 @@ export class AccountBrowsers {
       throw new Error(`Agent Chrome couldn't open the first ${account.name} tab: ${String(error).split("\n")[0]}`);
     }
     this.log(`Agent Chrome opened ${account.name}`);
+    const windowId = await windowIdOf(context, first);
+    let helper: TabHelper | null = null;
+    try {
+      helper = await TabHelper.load(context, writeTabHelper(join(agentChromeHome(), "TabHelper")));
+    } catch (error) {
+      this.log(`Agent Chrome couldn't load its tab helper for ${account.name}: ${String(error).split("\n")[0]}`);
+    }
     const title = windowTitle(account.name);
     const pid = this.windows ? await this.windows.pidOf(title).catch(() => null) : null;
-    // The first tab is in the account's own window, the one with its name in the title.
+    // The account's one window, the one with its name in the title.
     const main = this.windows ? await this.windows.find(title).catch(() => null) : null;
     if (pid) {
       this.pids.set(account.name, pid);
@@ -309,7 +351,7 @@ export class AccountBrowsers {
     });
     // Tabs restored from the last session belong to nobody.
     for (const page of context.pages()) if (page !== first) this.track(page, account.name, null);
-    return { account, context, first: { page: first, hwnd: main?.hwnd ?? null } };
+    return { account, context, first, windowId, hwnd: main?.hwnd ?? null, helper };
   }
 
   private track(page: Page, account: string, owner: string | null): TrackedPage {
@@ -329,7 +371,7 @@ export class AccountBrowsers {
  * background, and returns its page. Playwright's newPage opens a blank foreground tab, which leaves
  * a blank tab behind if loading fails and makes Chrome ask Windows for the foreground.
  */
-async function createTarget(context: BrowserContext, params: { url: string; newWindow?: boolean; background: boolean }): Promise<Page> {
+async function createTarget(context: BrowserContext, params: { url: string; background: boolean; windowId?: number }): Promise<Page> {
   const anchor = context.pages().find((page) => !page.isClosed());
   if (!anchor) throw new Error("Agent Chrome has no tab to open a new one from.");
   const session = await context.newCDPSession(anchor);
@@ -340,4 +382,27 @@ async function createTarget(context: BrowserContext, params: { url: string; newW
   } finally {
     await session.detach().catch(() => undefined);
   }
+}
+
+/** Chrome's id for the window a page is in, or null. */
+async function windowIdOf(context: BrowserContext, page: Page): Promise<number | null> {
+  try {
+    const session = await context.newCDPSession(page);
+    try {
+      return ((await session.send("Browser.getWindowForTarget")) as { windowId: number }).windowId;
+    } finally {
+      await session.detach().catch(() => undefined);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the page is its window's showing tab (and the window isn't minimised). */
+async function isShowing(page: Page): Promise<boolean> {
+  return (await page.evaluate("document.visibilityState").catch(() => "hidden")) === "visible";
+}
+
+function alreadyOpen(account: string): string {
+  return `The ${account} profile is already open in a Chrome window Agent Chrome didn't start (for example from its shortcut, to sign in). Close every "${windowTitle(account)}" window, then try again.`;
 }

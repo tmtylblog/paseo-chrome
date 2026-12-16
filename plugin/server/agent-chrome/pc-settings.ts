@@ -8,8 +8,8 @@ import { agentChromeHome } from "./accounts";
  * - `front` (the default): an account's window is brought to the front, with keyboard focus,
  *   before each action, so pages see real focus. For PCs nobody works at.
  * - `never`: Agent Chrome never brings a window to the front or takes keyboard focus, for a PC
- *   someone is using. Each tab gets its own window, opened in the background; mouse paths still go
- *   to the window as Windows messages, but presses and the wheel go over DevTools (a posted press
+ *   someone is using. Tabs open in the background in the account's one window and are switched to
+ *   with the tab helper, which doesn't activate the window; mouse paths still go to the window as Windows messages, but presses and the wheel go over DevTools (a posted press
  *   makes Chrome ask Windows for the foreground, and a posted wheel lands on whatever window is
  *   under the pointer). autofill_login isn't available.
  */

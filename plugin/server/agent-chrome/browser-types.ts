@@ -98,8 +98,21 @@ export interface Page {
   off(event: "dialog", listener: (dialog: Dialog) => void): unknown;
 }
 
+/** A service worker, such as an extension's background worker. */
+export interface Worker {
+  url(): string;
+  evaluate<R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R>;
+}
+
+export interface Browser {
+  newBrowserCDPSession(): Promise<CDPSession>;
+}
+
 export interface BrowserContext {
   pages(): Page[];
+  /** The browser; Patchright returns it for persistent contexts too. */
+  browser(): Browser | null;
+  serviceWorkers(): Worker[];
   newPage(): Promise<Page>;
   /** Takes a Page; typed loosely so Patchright's own context still fits this interface. */
   newCDPSession(page: object): Promise<CDPSession>;

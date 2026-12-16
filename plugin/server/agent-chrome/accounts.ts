@@ -25,8 +25,6 @@ export interface AgentChromeConfig {
   /** The PCs Agent Chrome runs on (computer names), or null for every PC that has the file. */
   hosts: string[] | null;
   accounts: Account[];
-  /** Most tabs one account may have open on one site at once. */
-  maxTabsPerSite: number;
   /**
    * Projects whose new agents keep Paseo's built-in browser_* tools (patterns as in
    * Account.projects). Everywhere else Agent Chrome runs they're taken away from Claude agents,
@@ -45,7 +43,6 @@ export const SCRATCH: Account = Object.freeze({ name: "scratch", color: "#5f6368
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COLOR = /^#[0-9a-f]{6}$/i;
 const HOST_NAME = /^[a-z0-9.-]+$/i;
-const DEFAULT_MAX_TABS_PER_SITE = 3;
 
 /**
  * Agent Chrome's own folder: `%LOCALAPPDATA%\AgentChrome`, which holds the accounts file, this
@@ -127,10 +124,6 @@ export class AccountsStore {
     return projectMatches(project, this.config()?.paseoBrowserProjects ?? []);
   }
 
-  maxTabsPerSite(): number {
-    return this.config()?.maxTabsPerSite ?? DEFAULT_MAX_TABS_PER_SITE;
-  }
-
   private config(): AgentChromeConfig | null {
     if (!existsSync(this.file)) return this.fail(`there's no accounts file (${this.file}), so Agent Chrome is off on this PC`, true);
     let mtimeMs: number;
@@ -170,7 +163,8 @@ export class AccountsStore {
 }
 
 export function parseConfig(raw: unknown): AgentChromeConfig {
-  const { host, hosts, accounts, maxTabsPerSite, paseoBrowserProjects } = (raw ?? {}) as Record<string, unknown>;
+  // "maxTabsPerSite" from older files is ignored: there's no tab limit any more.
+  const { host, hosts, accounts, paseoBrowserProjects } = (raw ?? {}) as Record<string, unknown>;
   let list: string[] | null = null;
   if (hosts !== undefined) {
     if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h) => typeof h === "string" && h.trim())) {
@@ -182,16 +176,12 @@ export function parseConfig(raw: unknown): AgentChromeConfig {
     if (typeof host !== "string" || !host.trim()) throw new Error('"host" must be the computer name Agent Chrome runs on');
     list = [host.trim()];
   }
-  if (maxTabsPerSite !== undefined && !(Number.isInteger(maxTabsPerSite) && (maxTabsPerSite as number) >= 1)) {
-    throw new Error('"maxTabsPerSite" must be a whole number of at least 1');
-  }
   if (paseoBrowserProjects !== undefined && !(Array.isArray(paseoBrowserProjects) && paseoBrowserProjects.every((p) => typeof p === "string"))) {
     throw new Error('"paseoBrowserProjects" must be a list of project names');
   }
   return {
     hosts: list,
     accounts: parseAccounts(accounts),
-    maxTabsPerSite: (maxTabsPerSite as number | undefined) ?? DEFAULT_MAX_TABS_PER_SITE,
     paseoBrowserProjects: (paseoBrowserProjects as string[] | undefined) ?? [],
   };
 }

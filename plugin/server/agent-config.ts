@@ -141,17 +141,17 @@ function agentChromeGuidance(options: { accounts: string[]; scratch: boolean; fo
 
 Use the \`${AGENT_CHROME_SERVER_NAME}\` MCP tools for all web browsing, page inspection and browser automation. They drive Agent Chrome: a separate Chrome that only agents use, with one window per account. Don't use other browser tools (${OTHER_BROWSERS}), or the user's everyday Chrome, unless the user asks for one. ${paseoBrowser} ${which}
 
-- Call list_accounts, then use_account (or pass account to new_page). Several accounts can be open at once, each in its own window, so you can work as two logins side by side.
+- Call list_accounts, then use_account (or pass account to new_page). Several accounts can be open at once, each in its own window, so you can work as two logins side by side. Each account has one window: every new_page opens a new tab in it, and there's no limit on tabs.
 - Open your own tabs with new_page; each opens straight at its page. Leave your tabs open when you're done: the user closes Agent Chrome tabs themselves (it helps them tell the windows apart), so there's no tool to close one. Reuse a tab you opened with navigate_page rather than opening more than you need.
 - Read pages with take_snapshot and act on its refs (uid). click, fill, type_text, scroll and press_key move the mouse, pause and type like a person, so they take a moment; they also wait while a page settles and while you'd be reading it. Use fill and type_text's exact option for codes, URLs, emails and numbers.
 - **Handing a page to the user.** Whenever the user has to do something in a page (sign in, enter a 2FA code, solve a CAPTCHA or other bot check, or review something), open that page in Agent Chrome, call show_window with its pageId so it comes to the front of the screen, then ask in a popup naming the PC, the window and the tab that show_window's reply gives, with Done / Not now options. Don't click, type or navigate in that tab until they say they're done; then take_snapshot and carry on. If the user can't see it, it's no use to them, so never hand them a page in any other browser.
 - Sign in only with autofill_login, which has 1Password fill the login. Never type a password. If 1Password doesn't fill it, or a site that should be signed in asks you to sign in, hand the sign-in page to the user as above (account_health shows which sign-ins have lapsed).
 - If a page shows a CAPTCHA or another bot check, never try to solve it and never use a CAPTCHA-solving service: hand it to the user as above.
 - Screenshots show only what's on screen; scroll to see more. evaluate_script runs in an isolated world: it sees the page's DOM but not its JavaScript variables. Console messages aren't available.
-- Don't hammer sites: one thing at a time, no rapid repeats, and only a few tabs per site. Agent Chrome looks like an ordinary Chrome, but behaviour can still give it away.
+- Don't hammer sites: one thing at a time, no rapid repeats. Agent Chrome looks like an ordinary Chrome, but behaviour can still give it away.
 - These are the user's real accounts. Don't post, send messages, buy, delete, accept invitations or change account settings unless the user explicitly asked for that action.${
     options.focusNever
-      ? "\n- On this PC Agent Chrome never comes to the front on its own, since someone works at it: each tab opens in its own background window, and autofill_login isn't available, so hand sign-ins to the user. show_window still brings a window to the front, because that's a deliberate handoff: use it only when the user needs to act or look."
+      ? "\n- On this PC Agent Chrome never comes to the front on its own, since someone works at it: tabs open in the account's window without bringing it forward, and autofill_login isn't available, so hand sign-ins to the user. show_window still brings a window to the front, because that's a deliberate handoff: use it only when the user needs to act or look."
       : ""
   }`;
 }

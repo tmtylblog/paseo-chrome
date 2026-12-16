@@ -48,20 +48,3 @@ export class Pacing {
   }
 }
 
-/**
- * The site a URL belongs to, for the per-site tab limit: the host without `www.`, cut to its last
- * two labels, or three where the second-level label is short (example.co.uk).
- */
-export function siteOf(url: string): string | null {
-  let host: string;
-  try {
-    host = new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-  if (!host || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host === "localhost") return host || null;
-  const labels = host.replace(/^www\./, "").split(".");
-  if (labels.length <= 2) return labels.join(".");
-  const keep = labels[labels.length - 1].length === 2 && labels[labels.length - 2].length <= 3 ? 3 : 2;
-  return labels.slice(-keep).join(".");
-}

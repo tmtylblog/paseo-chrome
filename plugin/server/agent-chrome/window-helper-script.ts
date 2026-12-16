@@ -9,6 +9,8 @@ export const WINDOW_HELPER_SCRIPT = String.raw`
 #   info     { hwnd }             the same for a window handle, or null if it has closed
 #   pidOf    { title }            the process that owns the window with exactly this title, or null
 #   windowsOf { pid }             handles of the process's visible top-level Chrome windows
+#   inUse    { dir }              whether a running Chrome has this user data folder open (Chrome's
+#                                 own single-instance message window is named after the folder)
 #   restore  { hwnd, quiet }      un-minimise; with quiet, without activating it
 #   activate { hwnd }             bring to the front with keyboard focus
 #   present  { hwnd }             hand the window to the person at the PC: restore it if minimised,
@@ -47,6 +49,7 @@ public static class AgentWin {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
@@ -248,6 +251,7 @@ while ($true) {
         if ($h -eq [IntPtr]::Zero) { Reply $id $true $null } else { Reply $id $true ([int64][AgentWin]::Pid($h)) }
       }
       'windowsOf' { Reply $id $true @([AgentWin]::WindowsOf([uint32]$cmd.pid)) }
+      'inUse' { Reply $id $true ([AgentWin]::FindWindowEx([IntPtr](-3), [IntPtr]::Zero, 'Chrome_MessageWindow', [string]$cmd.dir) -ne [IntPtr]::Zero) }
       'foreground' {
         $h = [AgentWin]::Foreground()
         Reply $id $true @{ hwnd = [int64]$h; pid = [int64][AgentWin]::Pid($h); tick = [int64][AgentWin]::GetTickCount() }

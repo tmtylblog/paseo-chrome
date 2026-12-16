@@ -46,6 +46,8 @@ export function pcName(): string {
  *   how Fingerprint.com told Agent Chrome from Google Chrome. Without it the bar shows on the tab
  *   Chrome opens at startup, so AccountBrowsers closes that tab before any page loads; new tabs
  *   don't get the bar.
+ * - `--enable-unsafe-extension-debugging`, so AccountBrowsers can load its tab helper (tab-helper.ts)
+ *   over the DevTools pipe. Only the pipe Agent Chrome holds can use it; pages can't see it.
  */
 export function launchOptions(account: Account, { headless = false } = {}): LaunchOptions {
   return {
@@ -63,7 +65,7 @@ export function launchOptions(account: Account, { headless = false } = {}): Laun
       "--force-color-profile=srgb",
       `--disable-features=${PLAYWRIGHT_DISABLED_FEATURES.join(",")}`,
     ],
-    args: [`--disable-features=${AGENT_CHROME_DISABLED_FEATURES.join(",")}`, `--window-name=${windowTitle(account.name)}`],
+    args: [`--disable-features=${AGENT_CHROME_DISABLED_FEATURES.join(",")}`, `--window-name=${windowTitle(account.name)}`, "--enable-unsafe-extension-debugging"],
   };
 }
 
