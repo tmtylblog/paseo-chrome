@@ -165,7 +165,13 @@ export default function contribute(server: PluginServerContext) {
     const { url } = await endpointReady;
     const preapprove = supportsToolPreapproval(config.provider, home);
     const { askBeforeRiskyTools } = settings.get();
-    log(`Adding Agent Chrome tools (${allowed.join(", ")}) to ${config.provider} agent in ${project}`);
+    // Paseo's own browser tabs are hidden from the user, so its browser tools go wherever Agent
+    // Chrome runs, unless the accounts file lists the project under paseoBrowserProjects.
+    const allowPaseoBrowser = accounts.allowsPaseoBrowser(project);
+    log(
+      `Adding Agent Chrome tools (${allowed.join(", ")}) to ${config.provider} agent in ${project}` +
+        (allowPaseoBrowser ? "; Paseo's browser tools allowed" : config.provider === "claude" ? "; Paseo's browser tools removed" : ""),
+    );
     return {
       ...request,
       config: withAgentChrome(config, {
@@ -178,6 +184,7 @@ export default function contribute(server: PluginServerContext) {
         askBeforeRiskyTools,
         scratch,
         focusNever: pc.focusNever(),
+        allowPaseoBrowser,
       }),
     };
   }

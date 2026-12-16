@@ -2,7 +2,7 @@ import { rmSync } from "node:fs";
 import type { BrowserContext, Dialog, Page } from "./browser-types";
 import { profileDir, type Account } from "./accounts";
 import { launchOptions, seedProfile, windowTitle } from "./launch";
-import type { Foreground, WindowControl } from "./windows";
+import type { Foreground, Presented, WindowControl } from "./windows";
 
 export interface TrackedPage {
   id: number;
@@ -16,6 +16,11 @@ export interface TrackedPage {
   hwnd: number | null;
   /** When a tool last used it (ms), so the per-site tab limit can reuse the stalest one. */
   lastUsed: number;
+  /**
+   * Handed to the user with show_window: input and navigation are refused until the agent reads
+   * the page again with take_snapshot (after the user says they're done).
+   */
+  handoff: boolean;
 }
 
 interface OpenAccount {
@@ -71,6 +76,8 @@ export class AccountBrowsers {
   private readonly locks = new Map<string, Promise<unknown>>();
   /** Each open account's Chrome browser process, found from its titled window. */
   private readonly pids = new Map<string, number>();
+  /** When show_window last handed each account's window to the user (ms). */
+  private readonly shownAt = new Map<string, number>();
 
   constructor(
     private readonly launch: Launch,
@@ -82,6 +89,24 @@ export class AccountBrowsers {
 
   isOpen(account: string): boolean {
     return this.open.has(account);
+  }
+
+  /**
+   * show_window: brings the tab's window to the front on purpose so the person at the PC can act in
+   * it, in either focus mode. The tab is made the showing one, and the window is restored if
+   * minimised, maximised if small, and flashed in the taskbar.
+   */
+  async show(tracked: TrackedPage): Promise<Presented> {
+    if (!this.windows) throw new Error("Showing a window is only possible on Windows.");
+    this.shownAt.set(tracked.account, Date.now());
+    // Makes it the window's showing tab (in focus "never" each tab has a window of its own anyway).
+    await tracked.page.bringToFront();
+    let hwnd = tracked.hwnd && (await this.windows.info(tracked.hwnd)) ? tracked.hwnd : null;
+    if (!hwnd) hwnd = (await this.windows.find(windowTitle(tracked.account)))?.hwnd ?? null;
+    if (!hwnd) {
+      throw new Error(`The "${windowTitle(tracked.account)}" window can't be found. It may have been closed by hand; open the page again with new_page.`);
+    }
+    return this.windows.present(hwnd);
   }
 
   /** Opens `url` in a new tab of the account's browser (starting it if needed), owned by `owner`. */
@@ -140,8 +165,9 @@ export class AccountBrowsers {
    * Runs `fn` with the account's window to itself. Input moves the window's mouse and focus, so two
    * agents acting on tabs of the same account at once would get in each other's way.
    */
-  exclusive<T>(account: string, fn: () => Promise<T>): Promise<T> {
-    const guarded = () => this.keepInBackground(account, fn);
+  exclusive<T>(account: string, fn: () => Promise<T>, options: { foreground?: boolean } = {}): Promise<T> {
+    // show_window brings the window forward on purpose, so it skips the quiet-mode clean-up.
+    const guarded = () => (options.foreground ? fn() : this.keepInBackground(account, fn));
     const previous = this.locks.get(account) ?? Promise.resolve();
     const run = previous.then(guarded, guarded);
     this.locks.set(account, run.catch(() => undefined));
@@ -157,17 +183,20 @@ export class AccountBrowsers {
     const windows = this.windows;
     if (!this.quiet() || !windows || !pid) return fn();
     const before = await windows.foreground().catch(() => null);
+    const started = Date.now();
     try {
       return await fn();
     } finally {
       if (before) {
-        await this.settle(pid, before);
-        setTimeout(() => void this.settle(pid, before), LATE_SETTLE_MS).unref?.();
+        await this.settle(account, pid, before, started);
+        setTimeout(() => void this.settle(account, pid, before, started), LATE_SETTLE_MS).unref?.();
       }
     }
   }
 
-  private async settle(pid: number, before: Foreground): Promise<void> {
+  private async settle(account: string, pid: number, before: Foreground, started: number): Promise<void> {
+    // The user has been handed a window since this action began (show_window): leave it in front.
+    if ((this.shownAt.get(account) ?? 0) >= started) return;
     try {
       const { tookForeground, gaveBack } = await this.windows!.settle(pid, before);
       if (tookForeground) this.log(`Agent Chrome took the foreground${gaveBack ? " and gave it back" : " while someone was using the PC; left it"}`);
@@ -209,6 +238,7 @@ export class AccountBrowsers {
     seedProfile(dir, account);
     const quiet = this.quiet();
     const before = quiet && this.windows ? await this.windows.foreground().catch(() => null) : null;
+    const startedAt = Date.now();
     let context: BrowserContext;
     try {
       context = await this.launch(dir, launchOptions(account, { headless: this.headless }));
@@ -259,7 +289,7 @@ export class AccountBrowsers {
     const main = this.windows ? await this.windows.find(title).catch(() => null) : null;
     if (pid) {
       this.pids.set(account.name, pid);
-      if (before) await this.settle(pid, before);
+      if (before) await this.settle(account.name, pid, before, startedAt);
     }
     context.on("close", () => {
       this.log(`Agent Chrome ${account.name} closed`);
@@ -285,7 +315,7 @@ export class AccountBrowsers {
   private track(page: Page, account: string, owner: string | null): TrackedPage {
     const existing = this.byPage.get(page);
     if (existing) return existing;
-    const tracked: TrackedPage = { id: this.nextId++, page, account, owner, dialog: this.early.get(page) ?? null, hwnd: null, lastUsed: Date.now() };
+    const tracked: TrackedPage = { id: this.nextId++, page, account, owner, dialog: this.early.get(page) ?? null, hwnd: null, lastUsed: Date.now(), handoff: false };
     this.early.delete(page);
     this.pages.set(tracked.id, tracked);
     this.byPage.set(page, tracked);

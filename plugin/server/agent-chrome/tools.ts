@@ -8,7 +8,7 @@ import type { AccountBrowsers, TrackedPage } from "./browsers";
 import { challengeMessage, detectChallenge } from "./challenge";
 import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport } from "./health";
 import type { HumanInput, WindowRef } from "./input";
-import { windowTitle } from "./launch";
+import { pcName, windowTitle } from "./launch";
 import { siteOf, type Pacing } from "./pacing";
 import type { PcSettings } from "./pc-settings";
 
@@ -59,6 +59,17 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
     description:
       "Open a new tab in an account's window, straight at a URL. Tabs stay open when you're done: the user closes them, so there's no tool to close one. If the account already has the most tabs allowed on that site, your project's least recently used tab there is reused for the new page instead.",
     inputSchema: schema({ url: { type: "string", description: "http, https, data: or about:blank URL." }, account, timeout }, ["url"]),
+  },
+  {
+    name: "show_window",
+    description:
+      "Bring an Agent Chrome window, with one of your tabs showing, to the front of this PC's screen on purpose, so the user can act in it: sign in, enter a 2FA code, solve a CAPTCHA or check something. It's restored if minimised, maximised if small, and its taskbar button flashes. Works on every PC, including ones where Agent Chrome otherwise never comes to the front. The reply names the PC, the window and the tab: ask the user in a popup to do the step there, and don't type into that tab until they say they're done (then take_snapshot and carry on).",
+    inputSchema: schema(
+      {
+        pageId: { ...pageId, description: "The tab to show, from list_pages or new_page. Open the page with new_page first if it isn't open." },
+        account: { ...account, description: "Show this account's window with your most recently used tab in it, if you don't pass pageId." },
+      },
+    ),
   },
   {
     name: "navigate_page",
@@ -247,7 +258,7 @@ export class AgentChromeTools {
         if (site && onSite.length >= max) {
           // Tabs are never closed, so at the limit the project's own stalest tab on the site takes
           // the new page; if the project has none there, it's for the user to close one.
-          const reuse = onSite.filter((p) => p.owner === project && !p.dialog).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+          const reuse = onSite.filter((p) => p.owner === project && !p.dialog && !p.handoff).sort((a, b) => a.lastUsed - b.lastUsed)[0];
           if (!reuse) {
             throw new Error(
               `${chosen.name} already has ${onSite.length} tabs open on ${site}, the most allowed, and none of them is this project's to reuse. Agents never close tabs, so ask the user to close one, or work in a tab you have with navigate_page.`,
@@ -273,6 +284,38 @@ export class AgentChromeTools {
       case "list_console_messages":
       case "get_console_message":
         throw new Error(CONSOLE_UNAVAILABLE);
+      case "show_window": {
+        let shown: TrackedPage | undefined;
+        if (args.pageId !== undefined) {
+          shown = this.page(args.pageId, allowed, project);
+        } else {
+          const chosen = this.pick(allowed, args.account, project, false);
+          if (!this.deps.browsers.isOpen(chosen.name)) {
+            throw new Error(`${chosen.name}'s window isn't open. Open the page the user needs with new_page, then call show_window with its pageId.`);
+          }
+          shown = this.deps.browsers
+            .list()
+            .filter((p) => p.account === chosen.name && this.canSee(p, allowed, project))
+            .sort((a, b) => b.lastUsed - a.lastUsed)[0];
+          if (!shown) throw new Error(`This project has no tab in ${chosen.name}. Open the page the user needs with new_page, then call show_window with its pageId.`);
+          shown.lastUsed = Date.now();
+        }
+        const target = shown;
+        const done = await this.deps.browsers.exclusive(target.account, () => this.deps.browsers.show(target), { foreground: true });
+        target.handoff = true;
+        const tab = (await target.page.title().catch(() => "")) || target.page.url();
+        const name = windowTitle(target.account);
+        const titleBar = done.title && done.title !== name ? ` (its title bar reads "${done.title}")` : "";
+        const changes = [done.restored ? "restored from the taskbar" : "", done.maximized ? "maximised" : ""].filter(Boolean).join(" and ");
+        const front = done.foreground
+          ? `It's in front${changes ? `, ${changes},` : ""} and its taskbar button is flashing.`
+          : `Windows didn't let it take the front${changes ? ` (it was ${changes})` : ""}, so its taskbar button is flashing for the user to click.`;
+        return text(
+          `On ${pcName()}, the "${name}" window${titleBar} is showing tab ${target.id}, "${tab}". ${front}\n` +
+            `Now ask the user in a popup to do the step themselves on ${pcName()} in the "${name}" window, on the "${tab}" tab, with Done / Not now options. ` +
+            `Don't click, type or navigate in tab ${target.id} until they say they're done; then take_snapshot to see the page and carry on.`,
+        );
+      }
     }
 
     const tracked = this.page(args.pageId, allowed, project);
@@ -283,9 +326,10 @@ export class AgentChromeTools {
     // Input at a person's pace, and never on a bot check: that's for the user to solve.
     const act = <T>(fn: () => Promise<T>) =>
       withWindow(async () => {
+        if (tracked.handoff) throw new Error(handoffMessage(tracked.id));
         await this.deps.pacing.ready(page);
         const challenge = await detectChallenge(page).catch(() => null);
-        if (challenge) throw new Error(challengeMessage(tracked.id, challenge, title));
+        if (challenge) throw new Error(challengeMessage(tracked.id, challenge, title, pcName()));
         try {
           return await fn();
         } finally {
@@ -300,6 +344,7 @@ export class AgentChromeTools {
       case "navigate_page": {
         const type = args.type ?? "url";
         const opts = { timeout: timeoutOf(args), waitUntil: "domcontentloaded" as const };
+        if (tracked.handoff) throw new Error(handoffMessage(tracked.id));
         await withWindow(() =>
           this.navigate(tracked, async () => {
             if (type === "url") await page.goto(checkUrl(args.url), opts);
@@ -313,6 +358,8 @@ export class AgentChromeTools {
       }
       case "take_snapshot": {
         const snapshot = await page.ariaSnapshot({ mode: "ai", timeout: MAX_TIMEOUT_MS });
+        // Reading the page again is how an agent picks up after the user said they're done.
+        tracked.handoff = false;
         // Reading takes a person time; the next action on this tab waits for it.
         this.deps.pacing.read(page, snapshot);
         return text(`## Tab ${tracked.id} (${tracked.account}): ${await page.title()}\n${page.url()}\n\n${snapshot}${await this.challengeNote(tracked)}`);
@@ -384,7 +431,7 @@ export class AgentChromeTools {
         if (allowed.find((a) => a.name === tracked.account)?.scratch) throw new Error(SCRATCH_NO_LOGINS);
         if (this.deps.pc?.focusNever()) {
           throw new Error(
-            "On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Stop and ask the user to sign in in that window themselves.",
+            `On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Call show_window with pageId ${tracked.id}, then ask the user in a popup to sign in themselves in that window, and don't type into the tab until they say they're done.`,
           );
         }
         const element = this.element(tracked, args.uid);
@@ -476,7 +523,7 @@ export class AgentChromeTools {
   /** A warning to add to a reply when the tab is showing a bot check. */
   private async challengeNote(tracked: TrackedPage): Promise<string> {
     const challenge = await detectChallenge(tracked.page).catch(() => null);
-    return challenge ? `\n\n${challengeMessage(tracked.id, challenge, windowTitle(tracked.account))}` : "";
+    return challenge ? `\n\n${challengeMessage(tracked.id, challenge, windowTitle(tracked.account), pcName())}` : "";
   }
 
   private pick(allowed: Account[], requested: unknown, project: string, explicit: boolean): Account {
@@ -562,6 +609,14 @@ async function untilDialog(tracked: TrackedPage, loading: Promise<unknown>): Pro
     stop = true;
     loading.catch(() => undefined);
   }
+}
+
+/** Refusal for input on a tab handed to the user with show_window. */
+function handoffMessage(tab: number): string {
+  return (
+    `Tab ${tab} is handed to the user (show_window), so it takes no input from agents until they're done. ` +
+    `Wait for them to answer your popup, then take_snapshot to see the page; after that you can carry on.`
+  );
 }
 
 function dialogNote(tracked: TrackedPage): string {

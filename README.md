@@ -80,6 +80,7 @@ Accounts live in a local file on each Agent Chrome PC, `%LOCALAPPDATA%\AgentChro
 - `hosts`: the computer names of the PCs Agent Chrome runs on. On any other PC that has the file, Agent Chrome stays off and says where it runs, so one shared list is also each PC's off switch. Leave it out to run on every PC that has the file. The older single `host` still works. A PC without the file has no Agent Chrome at all.
 - `accounts`: each account's `name`, window `color`, the `projects` that may use it, and optionally the `sites` it should stay signed in to (for `account_health`). Projects are the names Paseo shows in its sidebar; `*` matches anything and case doesn't matter. Names only: no passwords or cookies go in this file.
 - `maxTabsPerSite` (optional, 3 if left out): the most tabs one account may have open on one site. At the limit, a new page reuses that project's least recently used tab on the site instead (see **Tabs stay open** below).
+- `paseoBrowserProjects` (optional): projects whose new agents keep Paseo's built-in browser tools (see **Paseo's built-in browser is off** below). Leave it out and they're off everywhere Agent Chrome runs.
 
 A project no account lists gets **scratch**: a profile with no logins, shared by all such projects and wiped every time its browser starts. So does every project if the file can't be read, which hands out no account. `scratch` is reserved as an account name.
 
@@ -92,7 +93,7 @@ Normally Agent Chrome brings the account's window to the front before acting, so
 - Each tab opens in a background window of its own, through DevTools, so no tab ever has to be switched to. Nothing calls Windows to activate a window, and an action on a tab that isn't showing is refused.
 - Mouse paths are still posted to the window. Presses and the wheel go over DevTools at the same spot: a posted press makes Chrome take the foreground, and a posted wheel goes to whatever window is under the pointer, which may be yours. Keys always went over DevTools. A minimised window is restored without being activated.
 - After each action the plugin stops the window flashing in the taskbar. If an Agent Chrome window took the foreground anyway while nobody had touched the keyboard or mouse since the action began, the plugin hands it straight back.
-- `autofill_login` is refused, since 1Password's shortcut needs keyboard focus. Browser and extension shortcuts can't be sent over DevTools. Agents are told to ask you to sign in.
+- `autofill_login` is refused, since 1Password's shortcut needs keyboard focus. Browser and extension shortcuts can't be sent over DevTools. Agents are told to hand you the sign-in page with `show_window` (below), which does bring a window forward on these PCs too, because it's a deliberate handoff.
 - `document.hasFocus()` is false in a page until the agent first clicks in it, then true, although the window never comes to the front. A page can tell its window isn't the active one in other ways too, so this mode is a little easier to spot than the default.
 - Measured on a real display: clicks, typing and scrolling all landed in a covered window and the foreground never moved. The one exception is starting an account's browser, once per Paseo run. If you haven't used the PC for a while, Windows lets Chrome's first window take the foreground, and the plugin hands it back in about 0.15 seconds. While you're working, Windows doesn't let it.
 - A missing settings file means the default ("front"); one that can't be read is treated as "never".
@@ -106,6 +107,22 @@ Agents never close Agent Chrome tabs; you close them when you're done, which als
 - At the per-site tab limit, `new_page` loads the new page in that project's least recently used tab on the site and says which tab it reused. If none of the tabs there is the project's, it's refused and the agent is told to ask you to close one.
 - No blank tabs. `use_account` only picks the account; its browser starts with the agent's first `new_page` already in it, and Chrome's own startup tab is closed once that page is open. Every tab opens straight at its page, never as a blank tab first. Closing the last tab yourself closes that browser, and the next `new_page` starts it again.
 - A page that opens an alert while it loads is held for `handle_dialog`, as on any other page.
+
+### Handing a page to you: show_window
+
+When you have to do something in a page yourself (sign in, a 2FA code, a CAPTCHA, or checking something), the agent opens that page in Agent Chrome and calls `show_window`. It works on every PC, focus "never" included.
+
+- It makes the tab the showing one, restores the window if it's minimised, maximises it if it covers under 60% of the screen across or down, brings it to the front and flashes its taskbar button. If Windows won't let it take the front, the flashing button is still there to click.
+- Its reply gives the PC's name, the window ("Agent Chrome - <account>", plus the real title bar text in focus "never", where each tab has a window of its own) and the tab's title. The agent then asks you in a popup, naming them, with Done / Not now options.
+- Until then, the tab takes no clicks, typing or navigation from agents. The agent reads the page again with `take_snapshot` once you say you're done, and carries on. This is a guard against carrying straight on, not a lock: the agent decides when to read the page again.
+- On a focus "never" PC, the usual "give the foreground back" step is skipped for that window, including for an action that was still finishing when the window was shown.
+- Bot checks and sites that unexpectedly want a sign-in now tell the agent to do exactly this.
+
+### Paseo's built-in browser is off
+
+Paseo has its own browser tools (`browser_new_tab` and the rest), whose tabs sit in a pane of the agent's workspace that you often can't see and that can't be brought to the front. Wherever Agent Chrome runs, the plugin takes those tools away from every new Claude agent: it sets Claude Code's `disallowedTools` for them through the agent's provider options, so the agent doesn't have them at all. Paseo stores the setting with the agent, so it still applies after a restart. Agents made before this change keep the tools until they're recreated, but their guidance already sends web work to Agent Chrome. Agents on other providers (Codex and the like) don't accept that option, so they're told firmly not to use Paseo's browser unless you ask.
+
+To let a project use Paseo's browser after all, add it to `paseoBrowserProjects` in the accounts list (same patterns as an account's `projects`); new agents in that project then keep the tools and are told to use them only when you ask. Paseo's own setting `tools.groups.browser: false` in its config switches the tools off for every agent and provider on a PC, if you ever want that instead.
 
 ### Checking sign-ins: account_health
 
@@ -132,7 +149,7 @@ Logins stay in the profile. Google ties its Windows sessions to the device, so p
 ### What agents get
 
 - An `agent_chrome` MCP server on every new agent on a PC where Agent Chrome runs, with guidance to use it for all web work and naming the project's accounts (or explaining scratch). It's preapproved like the chrome tools, and **Ask before scripts and uploads** applies to it too. If you switch your everyday Chrome on for a project, its agents are told to use it only when you ask for it, or when a task needs a login none of the project's accounts has.
-- `list_accounts` and `use_account`, and tools shaped like the chrome ones: `list_pages`, `new_page` (takes an optional `account`), `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `fill`, `type_text`, `press_key`, `scroll`, `wait_for`, `handle_dialog`, `evaluate_script`, `upload_file`, `autofill_login` and `account_health`.
+- `list_accounts` and `use_account`, and tools shaped like the chrome ones: `list_pages`, `new_page` (takes an optional `account`), `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `fill`, `type_text`, `press_key`, `scroll`, `wait_for`, `handle_dialog`, `evaluate_script`, `upload_file`, `autofill_login`, `show_window` and `account_health`.
 - `evaluate_script` runs in an isolated world by default: it sees the DOM but not the page's variables, and leaves no trace. `mainWorld: true` sees the variables but can be noticed.
 
 What's enforced:
@@ -140,7 +157,7 @@ What's enforced:
 - **Account access.** A project only reaches accounts whose list includes it, checked on every call. A broken accounts file gives every project only scratch, not everything.
 - **Scratch holds no logins.** It's wiped every time it starts, `autofill_login` refuses it, it has no sign-in shortcut, and agents are told never to sign in or enter personal details there. That last part is guidance: an agent could still type into a sign-in form, and the login would last until scratch next starts.
 - **Signing in.** Passwords are never typed: `fill` and `type_text` refuse password fields. `autofill_login` clicks into the login field and presses 1Password's autofill shortcut (`Ctrl+\`) as real keyboard input.
-- **Bot checks.** When a page shows a CAPTCHA, Turnstile, press-and-hold or similar check, input on that tab is refused. The agent is told to stop and ask you to solve it in the account's window, and never to use a solving service.
+- **Bot checks.** When a page shows a CAPTCHA, Turnstile, press-and-hold or similar check, input on that tab is refused. The agent is told to stop, bring the window to you with `show_window`, and ask you in a popup to solve it, naming the PC and the window; it must never use a solving service.
 - **A person's pace.**
   - Pages get a moment to settle after loading.
   - After a snapshot, the next action waits for a reading time in proportion to the text.

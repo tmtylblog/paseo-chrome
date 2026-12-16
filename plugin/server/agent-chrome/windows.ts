@@ -24,6 +24,14 @@ export interface Foreground {
   tick: number;
 }
 
+/** What present() did: the window's title bar text, and whether it ended up in front. */
+export interface Presented {
+  title: string;
+  foreground: boolean;
+  restored: boolean;
+  maximized: boolean;
+}
+
 /** The window chores Agent Chrome needs from the OS. */
 export interface WindowControl {
   find(title: string): Promise<WindowInfo | null>;
@@ -36,6 +44,11 @@ export interface WindowControl {
   /** Un-minimises; `quiet` does it without activating the window. */
   restore(hwnd: number, quiet?: boolean): Promise<{ minimized: boolean }>;
   activate(hwnd: number): Promise<void>;
+  /**
+   * Hands the window to the person at the PC on purpose (show_window): restored if minimised,
+   * maximised if small, brought to the front, and its taskbar button flashed.
+   */
+  present(hwnd: number): Promise<Presented>;
   foreground(): Promise<Foreground>;
   /**
    * Stops the process's windows flashing in the taskbar, and if one of them took the foreground
@@ -88,6 +101,9 @@ export class PowerShellWindows implements WindowControl {
   }
   async activate(hwnd: number) {
     await this.send("activate", { hwnd });
+  }
+  present(hwnd: number) {
+    return this.send("present", { hwnd }) as Promise<Presented>;
   }
   async post(hwnd: number, steps: MouseStep[]) {
     if (steps.length) await this.send("post", { hwnd, steps });

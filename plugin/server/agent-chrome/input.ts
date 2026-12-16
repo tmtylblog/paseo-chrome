@@ -152,7 +152,7 @@ export class HumanInput {
   async shortcut(page: Page, win: WindowRef, keys: number[]): Promise<void> {
     if (this.quiet()) {
       throw new Error(
-        "On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Stop and ask the user to sign in in that window themselves.",
+        "On this PC Agent Chrome never takes keyboard focus, so 1Password's autofill shortcut can't be pressed. Call show_window for the tab, then ask the user in a popup to sign in in that window themselves.",
       );
     }
     if (!this.windows) throw new Error("This needs Agent Chrome's own window on Windows.");

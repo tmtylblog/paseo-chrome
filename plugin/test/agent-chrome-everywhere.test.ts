@@ -8,8 +8,8 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "../server/agent-chrome/tools";
-import { withAgentChrome, withRealChrome } from "../server/agent-config";
-import { AccountsStore, type Account } from "../server/agent-chrome/accounts";
+import { PASEO_BROWSER_TOOL_IDS, withAgentChrome, withRealChrome } from "../server/agent-config";
+import { AccountsStore, parseConfig, type Account } from "../server/agent-chrome/accounts";
 import { AccountBrowsers, isBlank } from "../server/agent-chrome/browsers";
 import type { Page } from "../server/agent-chrome/browser-types";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
@@ -392,5 +392,139 @@ describe("Agent Chrome tools with focus never (headless)", () => {
     const refused = await call("autofill_login", { pageId, uid: "e1" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /never takes keyboard focus/);
+  });
+});
+
+describe("Paseo's built-in browser", () => {
+  const options = { url: "u", token: "t", project: "P", accounts: ["a"], toolNames: AGENT_CHROME_TOOL_NAMES, preapprove: false, askBeforeRiskyTools: true };
+  const claude = { provider: "claude", cwd: "C:\\x", providerOptions: { disallowedTools: ["Bash(rm:*)"], fast_mode: true } } as unknown as Parameters<typeof withAgentChrome>[0];
+
+  it("is taken away from Claude agents wherever Agent Chrome runs, keeping their other options", () => {
+    const config = withAgentChrome(claude, options);
+    const options_ = config.providerOptions as { disallowedTools: string[]; fast_mode: boolean };
+    assert.equal(options_.fast_mode, true);
+    assert.ok(options_.disallowedTools.includes("Bash(rm:*)"), "the agent's own denials stay");
+    for (const tool of ["browser_new_tab", "browser_navigate", "browser_click", "browser_type", "browser_snapshot", "browser_list_tabs"]) {
+      assert.ok(options_.disallowedTools.includes(`mcp__paseo__${tool}`), tool);
+    }
+    assert.equal(PASEO_BROWSER_TOOL_IDS.length, 23);
+    assert.match(String(config.systemPrompt), /Paseo's built-in browser \(its browser_\* tools\) is switched off for you/);
+  });
+
+  it("is left alone for a project on paseoBrowserProjects, and for other providers, which are told not to use it", () => {
+    const allowed = withAgentChrome(claude, { ...options, allowPaseoBrowser: true });
+    assert.deepEqual((allowed.providerOptions as { disallowedTools: string[] }).disallowedTools, ["Bash(rm:*)"]);
+    assert.match(String(allowed.systemPrompt), /is allowed for this project, but use it only when the user asks/);
+    const codex = withAgentChrome({ provider: "codex", cwd: "C:\\x" } as unknown as Parameters<typeof withAgentChrome>[0], options);
+    assert.equal(codex.providerOptions, undefined, "other providers reject Claude's option");
+    assert.match(String(codex.systemPrompt), /Never use Paseo's built-in browser/);
+  });
+
+  it("is listed per project in the accounts file", () => {
+    assert.deepEqual(parseConfig({ accounts: [] }).paseoBrowserProjects, []);
+    assert.deepEqual(parseConfig({ accounts: [], paseoBrowserProjects: ["Browser Lab*"] }).paseoBrowserProjects, ["Browser Lab*"]);
+    assert.throws(() => parseConfig({ accounts: [], paseoBrowserProjects: "Browser Lab" }), /paseoBrowserProjects/);
+  });
+
+  it("guidance sends every page the user must act in through show_window and a popup", () => {
+    const prompt = String(withAgentChrome(claude, options).systemPrompt);
+    assert.match(prompt, /call show_window with its pageId/);
+    assert.match(prompt, /ask in a popup naming the PC, the window and the tab/);
+    assert.match(prompt, /Don't click, type or navigate in that tab until they say they're done/);
+    assert.match(String(withAgentChrome(claude, { ...options, focusNever: true }).systemPrompt), /show_window still brings a window to the front/);
+  });
+});
+
+describe("show_window (headless, recorded window helper)", () => {
+  let home: string;
+  let browsers: AccountBrowsers;
+  let handle: ReturnType<typeof createAgentChromeHandler>;
+  let site: ReturnType<typeof createServer>;
+  let siteUrl: string;
+  let nextId = 1;
+  const presented: number[] = [];
+
+  before(async () => {
+    home = mkdtempSync(join(tmpdir(), "agent-chrome-show-"));
+    process.env.AGENT_CHROME_HOME = home;
+    writeFileSync(join(home, "accounts.json"), JSON.stringify({ hosts: [hostname()], accounts: [{ name: "alpha", projects: ["S"] }] }));
+    // Focus "never": show_window is a deliberate handoff, so it still brings the window forward.
+    writeFileSync(join(home, "settings.json"), JSON.stringify({ focus: "never" }));
+    const pc = new PcSettings();
+    const settings = new SettingsStore(home);
+    const window = { hwnd: 42, minimized: false, dpi: 96, origin: [0, 0] as [number, number] };
+    const windows = {
+      find: async () => window,
+      info: async () => window,
+      pidOf: async () => null,
+      windowsOf: async () => [],
+      foreground: async () => ({ hwnd: 1, pid: 1, tick: 0 }),
+      settle: async () => ({ tookForeground: false, gaveBack: false }),
+      restore: async () => ({ minimized: false }),
+      activate: async () => {},
+      present: async (hwnd: number) => {
+        presented.push(hwnd);
+        return { title: "Agent Chrome - alpha", foreground: true, restored: false, maximized: true };
+      },
+      post: async () => {},
+      keys: async () => {},
+      stop() {},
+    } satisfies WindowControl;
+    const { chromium } = await import("patchright");
+    browsers = new AccountBrowsers((dir, options) => chromium.launchPersistentContext(dir, options), () => {}, true, windows, () => pc.focusNever());
+    const input = new HumanInput(null, seeded(), () => pc.focusNever());
+    handle = createAgentChromeHandler(new AgentChromeTools({ accounts: new AccountsStore(), browsers, input, settings, pacing: new Pacing(seeded(), 0), pc }));
+    site = createServer((_request, response) => {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end(`<title>Sign in</title><button onclick="this.textContent='clicked'">Press</button>`);
+    });
+    await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+    siteUrl = `http://127.0.0.1:${(site.address() as AddressInfo).port}`;
+  });
+
+  after(async () => {
+    await browsers?.closeAll();
+    site?.close();
+    delete process.env.AGENT_CHROME_HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const reply = (await handle({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, "S")) as JsonRpcMessage;
+    const result = reply.result as { content: { type: string; text?: string }[]; isError?: boolean };
+    return { text: result.content.map((c) => c.text ?? `[${c.type}]`).join("\n"), isError: Boolean(result.isError) };
+  }
+
+  it("is offered to agents", () => {
+    assert.ok(AGENT_CHROME_TOOL_NAMES.includes("show_window"));
+  });
+
+  it("brings the tab's window forward even with focus never, naming the PC, window and tab, then holds the tab for the user", async () => {
+    assert.match((await call("show_window", { account: "alpha" })).text, /isn't open/);
+    const opened = await call("new_page", { url: siteUrl + "/" });
+    const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+    const shown = await call("show_window", { pageId });
+    assert.equal(shown.isError, false, shown.text);
+    assert.deepEqual(presented, [42]);
+    const pc = process.env.COMPUTERNAME || hostname();
+    assert.match(shown.text, new RegExp(`On ${pc}, the "Agent Chrome - alpha" window is showing tab ${pageId}, "Sign in"`));
+    assert.match(shown.text, /maximised/);
+    assert.match(shown.text, /ask the user in a popup/);
+
+    const snapshot = await call("take_snapshot", { pageId });
+    const button = snapshot.text.split("\n").find((line) => /button "Press"/.test(line))?.match(/\[ref=(e\d+)\]/)?.[1];
+    assert.equal((await call("show_window", { pageId })).isError, false);
+    const blocked = await call("click", { pageId, uid: button });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /handed to the user/);
+    assert.match((await call("navigate_page", { pageId, type: "reload" })).text, /handed to the user/);
+    assert.equal((await call("take_snapshot", { pageId })).isError, false, "reading the page picks up after the user");
+    assert.equal((await call("click", { pageId, uid: button })).isError, false);
+  });
+
+  it("shows the account's window with the project's latest tab when no pageId is given", async () => {
+    const shown = await call("show_window", { account: "alpha" });
+    assert.equal(shown.isError, false, shown.text);
+    assert.match(shown.text, /"Agent Chrome - alpha" window is showing tab \d+/);
   });
 });

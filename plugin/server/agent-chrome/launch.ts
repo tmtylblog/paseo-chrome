@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Account } from "./accounts";
 
@@ -20,6 +21,11 @@ export interface LaunchOptions {
 /** The title every window of an account's browser has, so it can be found and told apart. */
 export function windowTitle(account: string): string {
   return `Agent Chrome - ${account}`;
+}
+
+/** This PC's name as Windows shows it, so agents can tell the user which PC to look at. */
+export function pcName(): string {
+  return process.env.COMPUTERNAME || hostname();
 }
 
 /**

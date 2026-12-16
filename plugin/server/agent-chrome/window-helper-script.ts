@@ -11,6 +11,10 @@ export const WINDOW_HELPER_SCRIPT = String.raw`
 #   windowsOf { pid }             handles of the process's visible top-level Chrome windows
 #   restore  { hwnd, quiet }      un-minimise; with quiet, without activating it
 #   activate { hwnd }             bring to the front with keyboard focus
+#   present  { hwnd }             hand the window to the person at the PC: restore it if minimised,
+#                                 maximise it if it covers under 60% of its monitor's work area either
+#                                 way, bring it to the front and flash its taskbar button; answers
+#                                 its title and what was done
 #   foreground {}                 the foreground window, its process, and the time (ms tick)
 #   settle   { pid, previous, since }
 #                                 stop the process's windows flashing in the taskbar, and if one of
@@ -161,6 +165,32 @@ public static class AgentWin {
     return ok;
   }
 
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+  [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public uint cbSize; public RECT monitor, work; public uint flags; }
+  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
+  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+
+  public static string Title(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
+
+  /** True if the window covers under 60% of its monitor's work area across or down. */
+  public static bool Small(IntPtr h) {
+    RECT r; if (!GetWindowRect(h, out r)) return false;
+    var i = new MONITORINFO(); i.cbSize = (uint)Marshal.SizeOf(i);
+    if (!GetMonitorInfo(MonitorFromWindow(h, 2), ref i)) return false;
+    double w = i.work.r - i.work.l, ht = i.work.b - i.work.t;
+    return (r.r - r.l) < 0.6 * w || (r.b - r.t) < 0.6 * ht;
+  }
+
+  /** Flashes the window's caption and taskbar button a few times, whether or not it's in front. */
+  public static void Flash(IntPtr h, uint times) {
+    var f = new FLASHWINFO { hwnd = h, dwFlags = 3, uCount = times, dwTimeout = 0 };
+    f.cbSize = (uint)Marshal.SizeOf(f);
+    FlashWindowEx(ref f);
+  }
+
+  public static bool InFront(IntPtr h) { return GetForegroundWindow() == h; }
+
   static IntPtr ClientPoint(IntPtr h, int x, int y) {
     var p = new POINT { x = x, y = y }; ScreenToClient(h, ref p);
     return (IntPtr)(((p.y & 0xffff) << 16) | (p.x & 0xffff));
@@ -248,6 +278,26 @@ while ($true) {
         Reply $id $true @{ sent = $true }
       }
       'activate' { Reply $id $true @{ activated = [AgentWin]::Activate([IntPtr][int64]$cmd.hwnd) } }
+      'present' {
+        $h = [IntPtr][int64]$cmd.hwnd
+        if (-not [AgentWin]::Shown($h)) { throw 'The window has closed.' }
+        $restored = $false; $maximized = $false
+        if ([AgentWin]::IsIconic($h)) {
+          # SW_RESTORE (9) brings it back to its last size.
+          [AgentWin]::ShowWindow($h, 9) | Out-Null; $restored = $true
+          Start-Sleep -Milliseconds 300
+        }
+        if (-not [AgentWin]::IsZoomed($h) -and [AgentWin]::Small($h)) {
+          # SW_MAXIMIZE (3).
+          [AgentWin]::ShowWindow($h, 3) | Out-Null; $maximized = $true
+          Start-Sleep -Milliseconds 300
+        }
+        [AgentWin]::Activate($h) | Out-Null
+        Start-Sleep -Milliseconds 200
+        if (-not [AgentWin]::InFront($h)) { [AgentWin]::Activate($h) | Out-Null; Start-Sleep -Milliseconds 200 }
+        [AgentWin]::Flash($h, 6)
+        Reply $id $true @{ title = [AgentWin]::Title($h); foreground = [AgentWin]::InFront($h); restored = $restored; maximized = $maximized }
+      }
       'post' {
         $h = [IntPtr][int64]$cmd.hwnd
         if (-not [AgentWin]::IsWindow($h)) { throw 'The window has closed.' }
