@@ -355,16 +355,30 @@ describe("Agent Chrome tools with focus never (headless)", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  const showing = async (id: number) => (await browsers.get(id)!.page.evaluate("document.visibilityState")) === "visible";
+  async function windowOf(page: Page): Promise<number> {
+    const session = await page.context().newCDPSession(page);
+    try {
+      return ((await session.send("Browser.getWindowForTarget")) as { windowId: number }).windowId;
+    } finally {
+      await session.detach();
+    }
+  }
+
   async function call(name: string, args: Record<string, unknown> = {}) {
     const reply = (await handle({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, "Q")) as JsonRpcMessage;
     const result = reply.result as { content: { type: string; text?: string }[]; isError?: boolean };
     return { text: result.content.map((c) => c.text ?? `[${c.type}]`).join("\n"), isError: Boolean(result.isError) };
   }
 
-  it("open tabs as background windows and still click, type and scroll in them", async () => {
+  it("open tabs in the account's one window, switch to an older one without the window, and click, type and scroll in it", async () => {
     const opened = await call("new_page", { url: siteUrl + "/" });
     assert.equal(opened.isError, false, opened.text);
     const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+    // A second tab takes the window; the first is behind it until the tab helper switches back.
+    const second = Number(/Opened tab (\d+)/.exec((await call("new_page", { url: siteUrl + "/" })).text)![1]);
+    assert.equal(await showing(second), true, "a new tab is the showing one");
+    assert.equal(await showing(pageId), false, "the first tab is behind it");
     const snapshot = (await call("take_snapshot", { pageId })).text;
     const ref = (pattern: RegExp) => snapshot.split("\n").find((line) => pattern.test(line))?.match(/\[ref=(e\d+)\]/)?.[1];
     assert.equal((await call("click", { pageId, uid: ref(/button "Press"/) })).isError, false);
@@ -372,23 +386,26 @@ describe("Agent Chrome tools with focus never (headless)", () => {
     assert.equal((await call("scroll", { pageId, deltaY: 600 })).isError, false);
     const read = await call("evaluate_script", { pageId, function: "() => [document.querySelector('button').textContent, document.querySelector('input').value, scrollY > 0]" });
     assert.match(read.text, /"clicked",\s*"quiet",\s*true/);
+    assert.equal(await showing(pageId), true, "acting in it switched the window to it");
+    assert.equal(await showing(second), false);
     const listed = await call("list_accounts");
     assert.match(listed.text, /never comes to the front/);
   });
 
-  it("open every tab straight at its page, leave no blank tab, and never close one", async () => {
-    for (const path of ["/", "/"]) assert.equal((await call("new_page", { url: siteUrl + path })).isError, false);
-    const tabs = (await browsers.tabs("alpha")).map((p) => p.url());
-    assert.equal(tabs.length, 3, "every tab opened is still there");
+  it("open as many tabs on one site as asked, all in one window, straight at their page, and never close one", async () => {
+    for (let i = 0; i < 4; i++) assert.equal((await call("new_page", { url: siteUrl + "/" })).isError, false);
+    const pages = await browsers.tabs("alpha");
+    const tabs = pages.map((p) => p.url());
+    assert.equal(tabs.length, 6, "every tab opened is still there, with no per-site limit");
+    assert.equal(new Set(await Promise.all(pages.map(windowOf))).size, 1, "one window");
     assert.deepEqual(tabs.filter(isBlank), [], "no blank tabs");
     assert.equal((await call("close_page", { pageId: 1 })).isError, true);
     assert.equal((await browsers.tabs("alpha")).length, tabs.length);
   });
 
   it("refuse autofill_login, which needs keyboard focus", async () => {
-    const reused = await call("new_page", { url: siteUrl + "/" });
-    assert.match(reused.text, /the most allowed, so your least recently used tab there, tab \d+ .*No tab was closed/, "at the limit of 3 the stalest tab is reused");
-    const pageId = Number(/tab (\d+) \(was/.exec(reused.text)![1]);
+    const opened = await call("new_page", { url: siteUrl + "/" });
+    const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
     const refused = await call("autofill_login", { pageId, uid: "e1" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /never takes keyboard focus/);
@@ -526,5 +543,25 @@ describe("show_window (headless, recorded window helper)", () => {
     const shown = await call("show_window", { account: "alpha" });
     assert.equal(shown.isError, false, shown.text);
     assert.match(shown.text, /"Agent Chrome - alpha" window is showing tab \d+/);
+  });
+});
+
+describe("a profile another Chrome already has open", () => {
+  it("isn't started at all, and the agent is told to have the user close that window", async () => {
+    let launched = false;
+    const windows = { inUse: async () => true } as unknown as WindowControl;
+    const browsers = new AccountBrowsers(
+      async () => {
+        launched = true;
+        throw new Error("launched");
+      },
+      () => {},
+      true,
+      windows,
+    );
+    const account = { name: "alpha", color: "#000000", projects: ["*"] } as Account;
+    await assert.rejects(browsers.newPage(account, "P", "https://example.com/"), /already open in a Chrome window Agent Chrome didn't start.*Close every "Agent Chrome - alpha" window/);
+    assert.equal(launched, false);
+    assert.equal(browsers.isOpen("alpha"), false);
   });
 });

@@ -41,6 +41,8 @@ export interface WindowControl {
   pidOf(title: string): Promise<number | null>;
   /** The process's visible top-level Chrome windows. */
   windowsOf(pid: number): Promise<number[]>;
+  /** Whether a running Chrome already has this profile folder open. */
+  inUse?(dir: string): Promise<boolean>;
   /** Un-minimises; `quiet` does it without activating the window. */
   restore(hwnd: number, quiet?: boolean): Promise<{ minimized: boolean }>;
   activate(hwnd: number): Promise<void>;
@@ -85,6 +87,9 @@ export class PowerShellWindows implements WindowControl {
   }
   pidOf(title: string) {
     return this.send("pidOf", { title }) as Promise<number | null>;
+  }
+  async inUse(dir: string) {
+    return Boolean(await this.send("inUse", { dir }));
   }
   async windowsOf(pid: number) {
     const list = (await this.send("windowsOf", { pid })) as number[] | number | null;

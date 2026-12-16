@@ -1,6 +1,5 @@
 {
   "hosts": ["MY-AGENT-PC", "MY-OTHER-PC"],
-  "maxTabsPerSite": 3,
   "accounts": [
     { "name": "work-alice", "color": "#1a73e8", "projects": ["Work App", "Work App *"], "sites": ["google.com", "slack.com"] },
     { "name": "work-bob", "color": "#e8710a", "projects": ["Work App", "Work App *"], "sites": ["google.com"] },

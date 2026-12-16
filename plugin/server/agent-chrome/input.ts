@@ -6,8 +6,13 @@ import { quietWindow, readyWindow, type MouseStep, type WindowControl, type Wind
 export interface WindowRef {
   /** The account's window title. */
   title: string;
-  /** The page's own window, when known (with focus "never" each tab opens in a window of its own). */
+  /** The account's window the tab is in, when known. */
   hwnd: number | null;
+  /**
+   * Makes the tab its window's showing tab without bringing the window forward (focus "never");
+   * true once it's showing.
+   */
+  show?: () => Promise<boolean>;
 }
 
 interface Box {
@@ -29,7 +34,7 @@ interface Mapping {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
 const NOT_SHOWING =
-  "That tab isn't showing: another tab is in front of it in its window, or its window is minimised. On this PC Agent Chrome never brings windows or tabs forward, so work in a tab that's showing (list_pages), or ask the user to switch to it.";
+  "That tab isn't showing and Agent Chrome couldn't switch to it without bringing its window forward (its tab helper isn't working, or the window is minimised and won't restore). On this PC Agent Chrome never brings windows forward, so ask the user to click that tab in the window.";
 
 /**
  * Human-looking input for Agent Chrome. With a window to post to (Windows, a visible window), the
@@ -41,8 +46,9 @@ const NOT_SHOWING =
  * won't restore), brought to the front, and the tab focused, so the page sees real focus.
  *
  * In quiet mode (`quiet()`, the PC's focus "never" setting) nothing is ever brought forward: the
- * page's own window is restored without activating it if it was minimised, an action on a tab
- * that isn't showing is refused, and button presses go over CDP, because a posted press makes
+ * account's window is restored without activating it if it was minimised, a tab that isn't showing
+ * is switched to by the tab helper (which doesn't activate the window), or refused if it can't be,
+ * and button presses go over CDP, because a posted press makes
  * Chrome ask Windows for the foreground. The wheel goes over CDP too, because Chrome passes a
  * posted wheel to whichever window is under the pointer, which may be the user's. Mouse paths are
  * still posted, which neither activates nor reroutes.
@@ -59,7 +65,7 @@ export class HumanInput {
 
   /**
    * Gets the page's window ready for input. Normally that brings the window and tab forward, as a
-   * person switching to it would; in quiet mode it only checks the tab is showing.
+   * person switching to it would; in quiet mode it makes the tab the showing one without that.
    */
   async focus(page: Page, win: WindowRef): Promise<Mapping | null> {
     if (this.quiet()) return this.quietFocus(page, win);
@@ -76,7 +82,7 @@ export class HumanInput {
 
   private async quietFocus(page: Page, win: WindowRef): Promise<Mapping | null> {
     const info = this.windows && win.hwnd ? await quietWindow(this.windows, win.hwnd) : null;
-    if ((await page.evaluate("document.visibilityState")) !== "visible") throw new Error(NOT_SHOWING);
+    if ((await page.evaluate("document.visibilityState")) !== "visible" && !(await win.show?.())) throw new Error(NOT_SHOWING);
     // Without its own window (a popup, or no window helper) the plans are played through CDP.
     return info ? this.mapping(page, info) : null;
   }

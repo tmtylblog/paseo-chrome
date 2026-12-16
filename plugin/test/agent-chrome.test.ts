@@ -16,7 +16,7 @@ import { HumanInput } from "../server/agent-chrome/input";
 import { launchOptions, PLAYWRIGHT_DISABLED_FEATURES, windowTitle } from "../server/agent-chrome/launch";
 import { loadPatchright, pluginDirectory } from "../server/agent-chrome/load-patchright";
 import { MERGED_PREFIX, withMergedAgentChrome } from "../server/agent-chrome/merged";
-import { Pacing, siteOf } from "../server/agent-chrome/pacing";
+import { Pacing } from "../server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
 import { PowerShellWindows, quietWindow, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
@@ -91,10 +91,10 @@ describe("Agent Chrome accounts", () => {
       assert.deepEqual(store.forProject("work app 2").map((a) => a.name), ["one"]);
       assert.deepEqual(store.forProject("Other"), [SCRATCH], "projects no list names get the login-less scratch profile");
       assert.deepEqual(store.all().map((a) => a.name), ["one", "two"], "scratch isn't one of the accounts");
-      assert.equal(store.maxTabsPerSite(), 3);
+      // Older files still say maxTabsPerSite; there's no tab limit any more, so it's ignored.
       write(store, { hosts: ["AGENT-PC"], maxTabsPerSite: 5, accounts: [{ name: "only", projects: ["Other"] }] });
       assert.deepEqual(store.forProject("Other").map((a) => a.name), ["only"]);
-      assert.equal(store.maxTabsPerSite(), 5);
+      assert.equal(store.problem(), null);
     }));
 
   it("give every project only the scratch profile, with a reason, when the file is broken", () =>
@@ -119,7 +119,7 @@ describe("Agent Chrome accounts", () => {
     assert.throws(() => parseConfig({ hosts: [], accounts: [] }), /hosts/);
     assert.throws(() => parseConfig({ hosts: "X", accounts: [] }), /hosts/);
     assert.throws(() => parseConfig({ host: "", accounts: [] }), /host/);
-    assert.throws(() => parseConfig({ hosts: ["X"], maxTabsPerSite: 0, accounts: [] }), /maxTabsPerSite/);
+    assert.doesNotThrow(() => parseConfig({ hosts: ["X"], maxTabsPerSite: 0, accounts: [] }), "the old tab limit is ignored");
     assert.throws(() => parseAccounts([{ name: "scratch" }]), /login-less/);
     assert.throws(() => parseAccounts([{ name: "a", sites: ["https://x.com/"] }]), /host names/);
     assert.deepEqual(parseAccounts([{ name: "a", sites: ["App.Example.com"] }])[0].sites, ["app.example.com"]);
@@ -265,16 +265,6 @@ describe("human input plans", () => {
     assert.equal(wheelPlan(1200, seeded()).length, 12);
     assert.ok(wheelPlan(1200, seeded()).every((s) => s.delta === -120));
     assert.ok(wheelPlan(-300, seeded()).every((s) => s.delta === 120));
-  });
-});
-
-describe("sites, for the per-site tab limit", () => {
-  it("group a site's subdomains, and country domains by their last three labels", () => {
-    assert.equal(siteOf("https://www.example.com/x"), "example.com");
-    assert.equal(siteOf("https://mail.example.com/"), "example.com");
-    assert.equal(siteOf("https://shop.example.co.uk/"), "example.co.uk");
-    assert.equal(siteOf("http://127.0.0.1:8080/"), "127.0.0.1");
-    assert.equal(siteOf("about:blank"), null);
   });
 });
 
@@ -458,7 +448,7 @@ describe("Agent Chrome tools (headless)", () => {
     home = mkdtempSync(join(tmpdir(), "agent-chrome-tools-"));
     process.env.AGENT_CHROME_HOME = home;
     accounts = new AccountsStore();
-    writeAccounts(20);
+    writeAccounts();
     settings = new SettingsStore(home);
     settings.update({ restrictToOwnTabs: true });
     const { chromium } = await import("patchright");
@@ -489,12 +479,11 @@ describe("Agent Chrome tools (headless)", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function writeAccounts(maxTabsPerSite: number) {
+  function writeAccounts() {
     writeFileSync(
       join(home, "accounts.json"),
       JSON.stringify({
         host: hostname(),
-        maxTabsPerSite,
         accounts: [
           { name: "alpha", projects: ["Project A", "Project B"] },
           { name: "beta", projects: ["Project A"] },
@@ -703,33 +692,32 @@ describe("Agent Chrome tools (headless)", () => {
     assert.ok(read.text.includes('"someone@example.com"'), read.text);
   });
 
-  it("at the per-site tab limit, reuse the project's stalest tab there instead of closing one, or refuse if it has none", async () => {
-    writeFileSync(
-      join(home, "accounts.json"),
-      JSON.stringify({ hosts: [hostname()], maxTabsPerSite: 2, accounts: [{ name: "delta", projects: ["Project D", "Project E"] }] }),
-    );
+  it("open every new_page as a new tab in the account's one browser, for any number of tabs and projects", async () => {
+    writeFileSync(join(home, "accounts.json"), JSON.stringify({ hosts: [hostname()], accounts: [{ name: "delta", projects: ["Project D", "Project E"] }] }));
     utimesSync(join(home, "accounts.json"), new Date(), new Date(Date.now() + Math.random() * 100000));
     try {
       const chosen = await call("Project D", "use_account", { account: "delta" });
       assert.match(chosen.text, /opens with your first new_page/);
       assert.equal(browsers.isOpen("delta"), false, "use_account doesn't open a window with a blank tab");
-      const older = Number(/Opened tab (\d+)/.exec((await call("Project D", "new_page", { url: siteUrl + "/form" })).text)![1]);
-      const newer = Number(/Opened tab (\d+)/.exec((await call("Project D", "new_page", { url: siteUrl + "/" })).text)![1]);
-      await call("Project D", "take_snapshot", { pageId: newer });
-      const before = (await browsers.tabs("delta")).length;
-      const reused = await call("Project D", "new_page", { url: siteUrl + "/cookie" });
-      assert.equal(reused.isError, false, reused.text);
-      assert.match(reused.text, new RegExp(`delta already has 2 tabs open on 127\\.0\\.0\\.1, the most allowed, so your least recently used tab there, tab ${older} \\(was .*/form\\), now shows the new page\\. No tab was closed`));
+      // Two projects at once on the same account, five tabs on one site between them.
+      const opened = await Promise.all(
+        [
+          ["Project D", "/form"],
+          ["Project E", "/"],
+          ["Project D", "/cookie"],
+          ["Project E", "/form"],
+          ["Project D", "/"],
+        ].map(([project, path]) => call(project, "new_page", { url: siteUrl + path, account: "delta" })),
+      );
+      for (const reply of opened) assert.equal(reply.isError, false, reply.text);
+      const ids = opened.map((reply) => Number(/Opened tab (\d+)/.exec(reply.text)![1]));
+      assert.equal(new Set(ids).size, 5, "five different tabs");
       const tabs = await browsers.tabs("delta");
-      assert.equal(tabs.length, before, "no tab opened or closed");
-      assert.ok(tabs.some((p) => p.url() === siteUrl + "/cookie"));
+      assert.equal(tabs.length, 5, "all in the one browser, none reused or closed");
       assert.ok(!tabs.some((p) => isBlank(p.url())));
-      const refused = await call("Project E", "new_page", { url: siteUrl + "/" });
-      assert.equal(refused.isError, true);
-      assert.match(refused.text, /none of them is this project's to reuse\. Agents never close tabs, so ask the user to close one/);
-      assert.equal((await browsers.tabs("delta")).length, before);
+      assert.equal(new Set(tabs.map((p) => p.context())).size, 1, "one browser for both projects");
     } finally {
-      writeAccounts(20);
+      writeAccounts();
     }
   });
 
