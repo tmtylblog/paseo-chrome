@@ -112,6 +112,10 @@ export class HumanInput {
       const mapping = await this.focus(page, win);
       const box = await this.reveal(page, locator, mapping);
       const target = aimAt(box, this.random);
+      const covering = await coveredBy(locator, box, target);
+      if (covering) {
+        throw new Error(`Something else is on top of that element where the click would land: ${covering}. Close or dismiss it first; take a screenshot to see.`);
+      }
       await this.moveTo(page, mapping, target, Math.min(box.width, box.height));
       for (let i = 0; i < clickCount; i++) {
         const { before, hold } = clickTiming(this.random);
@@ -422,6 +426,46 @@ async function stopOnDialog(action: () => Promise<void>): Promise<void> {
   } catch (error) {
     if (!(error instanceof DialogOpened)) throw error;
   }
+}
+
+/**
+ * What the click at `point` would really land on, if that isn't the element: an open panel or
+ * overlay on top takes the press, and the wrong thing gets clicked. Asked in the element's own
+ * frame and through open shadow roots. Null when the element (or something inside it, or a
+ * wrapper it sits in) is what's there, or when it can't be told.
+ */
+async function coveredBy(locator: Locator, box: Box, point: Point): Promise<string | null> {
+  // A locator that can't evaluate (or a page mid-navigation) just skips the check.
+  return Promise.resolve()
+    .then(() => locator.evaluate(
+      (element, { box, point }: { box: Box; point: Point }) => {
+        // Runs in the page, so stays plain JavaScript (and this project has no DOM types).
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        type Dom = any;
+        const el = element as Dom;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height || !box.width || !box.height) return null;
+        const x = r.left + (point.x - box.x) * (r.width / box.width);
+        const y = r.top + (point.y - box.y) * (r.height / box.height);
+        let root: Dom = el.ownerDocument;
+        let hit: Dom = null;
+        for (;;) {
+          const next: Dom = root.elementFromPoint(x, y);
+          if (!next || next === hit) break;
+          hit = next;
+          if (!next.shadowRoot) break;
+          root = next.shadowRoot;
+        }
+        if (!hit) return null;
+        // No named inner functions here: bundlers wrap those in a helper the page doesn't have.
+        for (let n: Dom = hit; n; n = n.parentNode ?? n.host ?? null) if (n === el) return null;
+        for (let n: Dom = el; n; n = n.parentNode ?? n.host ?? null) if (n === hit) return null;
+        const label = String(hit.getAttribute("aria-label") || hit.innerText || "").trim().replace(/\s+/g, " ").slice(0, 60);
+        return `<${String(hit.tagName).toLowerCase()}${hit.id ? `#${hit.id}` : ""}>${label ? ` "${label}"` : ""}`;
+      },
+      { box, point },
+    ))
+    .catch(() => null);
 }
 
 /** Refuses points outside the visible page, which would land on Chrome's own window or nowhere. */

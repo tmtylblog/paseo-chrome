@@ -28,7 +28,9 @@ export interface ElementHandle extends JSHandle {
 export interface Locator {
   boundingBox(): Promise<Box | null>;
   scrollIntoViewIfNeeded(): Promise<void>;
-  evaluate<R>(fn: (element: never) => R): Promise<R>;
+  /** `arg` is passed to `fn` in the page; type it on fn's own second parameter. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  evaluate<R>(fn: (element: never, arg: any) => R, arg?: unknown): Promise<R>;
   elementHandle(options?: { timeout?: number }): Promise<ElementHandle>;
   selectOption(value: string): Promise<unknown>;
   setInputFiles(files: string): Promise<void>;

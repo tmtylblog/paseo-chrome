@@ -51,6 +51,10 @@ function pages(crossOrigin: string): Record<string, string> {
         for (const type of ["mousedown", "mousemove", "mouseup", "click", "keydown"]) c.addEventListener(type, log);
         document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<button onclick="this.textContent=\\'shadow clicked\\'">Shadow</button>';
       </script>`,
+    "/covered": `<title>covered</title>
+      <button onclick="this.textContent='under clicked'" style="position:absolute;left:20px;top:20px">Under</button>
+      <span style="position:absolute;left:20px;top:80px"><button onclick="this.textContent='wrapped clicked'"><b>Wrapped</b></button></span>
+      <div id="panel" aria-label="Uploaded apps" style="position:absolute;left:0;top:0;width:400px;height:60px;background:#fff">Uploaded apps</div>`,
     "/inner": `<title>inner</title>
       <button onclick="this.textContent='inner clicked'">Inner</button>
       <input aria-label="Inner name"><input aria-label="Inner secret" type="password">
@@ -231,6 +235,23 @@ describe("Agent Chrome on frames, shadow DOM and canvases (headless)", () => {
     const at = (await evaluate(pageId, "() => { const a = document.getElementById('area'); return [a.scrollLeft, a.scrollTop] }")) as number[];
     assert.ok(at[0] > 0 && at[1] > 0, `scrolled to ${at}`);
     assert.equal(await evaluate(pageId, "() => scrollY"), 0, "only the area under the pointer scrolls");
+  });
+
+  it("refuse to click an element something else is covering, naming what's on top, and click it once it isn't", async () => {
+    const opened = await call("new_page", { url: siteUrl + "/covered", account: "alpha" });
+    assert.equal(opened.isError, false, opened.text);
+    const pageId = Number(/Opened tab (\d+)/.exec(opened.text)![1]);
+    const snapshot = (await call("take_snapshot", { pageId })).text;
+    const under = refsOf(snapshot, /button "Under"/)[0];
+    const refused = await call("click", { pageId, uid: under });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /Something else is on top of that element .*<div#panel> "Uploaded apps"/);
+    assert.equal(await evaluate(pageId, "() => document.querySelector('button').textContent"), "Under");
+    // Text inside a button is part of it, so clicking lands fine.
+    assert.equal((await call("click", { pageId, uid: refsOf(snapshot, /button "Wrapped"/)[0] })).isError, false);
+    await evaluate(pageId, "() => document.getElementById('panel').remove()");
+    assert.equal((await call("click", { pageId, uid: under })).isError, false);
+    assert.equal(await evaluate(pageId, "() => document.querySelector('button').textContent"), "under clicked");
   });
 
   it("refuse spots outside the visible page, and missing coordinates", async () => {
