@@ -27,7 +27,7 @@ export const WINDOW_HELPER_SCRIPT = String.raw`
 #                                 order and released in reverse. Browser and extension shortcuts
 #                                 (1Password's autofill) only answer real keyboard input.
 #   post     { hwnd, steps }      play mouse moves, buttons and wheel notches as window messages;
-#                                 steps are { at, op: move|down|up|wheel, x, y, delta } in screen
+#                                 steps are { at, op: move|down|up|wheel|hwheel, x, y, delta } in screen
 #                                 pixels (every step has x and y) and ms from the start
 #
 # Mouse input goes in as posted window messages, not SendInput, so the real cursor doesn't move,
@@ -212,6 +212,8 @@ public static class AgentWin {
         case 2: buttons = 0; PostMessage(h, 0x0202, IntPtr.Zero, point); break;
         // WM_MOUSEWHEEL: delta in the high word of wParam, screen coordinates in lParam.
         case 3: PostMessage(h, 0x020A, (IntPtr)((delta[i] << 16) | buttons), (IntPtr)(((y[i] & 0xffff) << 16) | (x[i] & 0xffff))); break;
+        // WM_MOUSEHWHEEL: the same, positive for right.
+        case 4: PostMessage(h, 0x020E, (IntPtr)((delta[i] << 16) | buttons), (IntPtr)(((y[i] & 0xffff) << 16) | (x[i] & 0xffff))); break;
       }
     }
     return at.Length;
@@ -307,7 +309,7 @@ while ($true) {
         if (-not [AgentWin]::IsWindow($h)) { throw 'The window has closed.' }
         if ([AgentWin]::IsIconic($h)) { throw 'The window is minimised.' }
         $steps = @($cmd.steps)
-        $ops = @{ move = 0; down = 1; up = 2; wheel = 3 }
+        $ops = @{ move = 0; down = 1; up = 2; wheel = 3; hwheel = 4 }
         $at = [double[]]($steps | ForEach-Object { [double]$_.at })
         $op = [int[]]($steps | ForEach-Object { $ops[[string]$_.op] })
         $x = [int[]]($steps | ForEach-Object { [int]$_.x })

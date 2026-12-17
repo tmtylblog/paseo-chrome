@@ -128,6 +128,88 @@ export class HumanInput {
     });
   }
 
+  /**
+   * Clicks at a point in the viewport (CSS pixels), for canvas and video surfaces with no element
+   * to aim at. The same paths as click: the mouse travels there along a human path (posted
+   * messages, or CDP without a window), and the press is posted normally or goes over CDP in quiet
+   * mode.
+   */
+  async clickAt(page: Page, win: WindowRef, point: Point, { clickCount = 1 } = {}): Promise<void> {
+    return stopOnDialog(async () => {
+      const mapping = await this.focus(page, win);
+      await inView(page, [point]);
+      await this.moveTo(page, mapping, point, 24);
+      for (let i = 0; i < clickCount; i++) {
+        const { before, hold } = clickTiming(this.random);
+        await this.buttons(page, mapping, i === 0 ? before : 70 + this.random() * 60, hold, i + 1);
+      }
+    });
+  }
+
+  /**
+   * Presses at `from`, moves to `to` along a human path with the button held, and releases.
+   * Normally the press, every move and the release are posted to the window (Windows carries the
+   * held button on each move). In quiet mode a posted press would make Chrome ask for the
+   * foreground, so the whole drag goes over CDP (press, moves with the button held, release).
+   */
+  async drag(page: Page, win: WindowRef, from: Point, to: Point): Promise<void> {
+    return stopOnDialog(async () => {
+      const mapping = await this.focus(page, win);
+      await inView(page, [from, to]);
+      await this.moveTo(page, mapping, from, 24);
+      const { before, hold } = clickTiming(this.random);
+      if (mapping && !this.quiet()) {
+        const toScreen = (p: Point) => ({ x: Math.round(mapping.origin.x + p.x * mapping.scale), y: Math.round(mapping.origin.y + p.y * mapping.scale) });
+        const start = toScreen(from);
+        const path = movePlan(start, toScreen(to), { targetSize: 24 * mapping.scale, random: this.random });
+        const moveAt = before + hold;
+        const end = moveAt + (path.at(-1)?.at ?? 0) + hold;
+        await this.windows!.post(mapping.hwnd, [
+          { at: before, op: "down", ...start },
+          ...path.map((p): MouseStep => ({ at: moveAt + p.at, op: "move", x: p.x, y: p.y })),
+          { at: end, op: "up", ...toScreen(to) },
+        ]);
+      } else {
+        const session = mapping ? await this.session(page) : null;
+        const send = (type: string, p: Point, buttons: number) =>
+          this.cdp(page, () =>
+            session
+              ? session.send("Input.dispatchMouseEvent", { type, x: p.x, y: p.y, button: type === "mouseMoved" && !buttons ? "none" : "left", buttons, clickCount: 1 })
+              : type === "mousePressed"
+                ? page.mouse.down()
+                : type === "mouseReleased"
+                  ? page.mouse.up()
+                  : page.mouse.move(p.x, p.y),
+          );
+        await sleep(before);
+        await send("mousePressed", from, 1);
+        await sleep(hold);
+        const start = Date.now();
+        for (const p of movePlan(from, to, { targetSize: 24, random: this.random })) {
+          await sleep(p.at - (Date.now() - start));
+          await send("mouseMoved", p, 1);
+        }
+        await sleep(hold);
+        await send("mouseReleased", to, 0);
+      }
+      this.pointer.set(page, to);
+    });
+  }
+
+  /**
+   * Turns the wheel at a point in the viewport (CSS pixels): about `dy` pixels down and `dx` right
+   * (negative for up and left), by the same paths as scroll.
+   */
+  async scrollAt(page: Page, win: WindowRef, point: Point, dx: number, dy: number): Promise<void> {
+    return stopOnDialog(async () => {
+      const mapping = await this.focus(page, win);
+      await inView(page, [point]);
+      await this.moveTo(page, mapping, point, 60);
+      if (dy) await this.wheel(page, mapping, dy);
+      if (dx) await this.wheel(page, mapping, dx, true);
+    });
+  }
+
   /** Scrolls by about `deltaY` CSS pixels (positive is down) with the wheel, over `locator` if given. */
   async scroll(page: Page, win: WindowRef, deltaY: number, locator?: Locator): Promise<void> {
     return stopOnDialog(async () => {
@@ -254,8 +336,11 @@ export class HumanInput {
     }
   }
 
-  private async wheel(page: Page, mapping: Mapping | null, deltaY: number): Promise<void> {
-    const plan = wheelPlan(deltaY, this.random);
+  /** Wheel notches for about `delta` CSS pixels: down (or, `horizontal`, right) when positive. */
+  private async wheel(page: Page, mapping: Mapping | null, delta: number, horizontal = false): Promise<void> {
+    const plan = wheelPlan(delta, this.random);
+    // wheelPlan's notches are negative for down; CDP takes pixels, positive for down and right.
+    const pixels = (notch: number) => (notch > 0 ? -100 : 100);
     if (mapping && this.quiet()) {
       // Quiet mode: Chrome hands a wheel message to whatever window is under the pointer, so a
       // posted wheel would scroll the user's window instead of a covered one. CDP it is.
@@ -265,18 +350,19 @@ export class HumanInput {
       for (const s of plan) {
         await sleep(s.at - (Date.now() - start));
         await this.cdp(page, () =>
-          session.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: 0, deltaY: s.delta > 0 ? -100 : 100 }),
+          session.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: horizontal ? pixels(s.delta) : 0, deltaY: horizontal ? 0 : pixels(s.delta) }),
         );
       }
     } else if (mapping) {
       const { x, y } = this.screenPoint(page, mapping);
-      const steps: MouseStep[] = plan.map((s) => ({ at: s.at, op: "wheel", delta: s.delta, x, y }));
+      // WM_MOUSEHWHEEL is positive for right, the other way round from WM_MOUSEWHEEL.
+      const steps: MouseStep[] = plan.map((s) => (horizontal ? { at: s.at, op: "hwheel", delta: -s.delta, x, y } : { at: s.at, op: "wheel", delta: s.delta, x, y }));
       await this.windows!.post(mapping.hwnd, steps);
     } else {
       const start = Date.now();
       for (const s of plan) {
         await sleep(s.at - (Date.now() - start));
-        await this.cdp(page, () => page.mouse.wheel(0, s.delta > 0 ? -100 : 100));
+        await this.cdp(page, () => page.mouse.wheel(horizontal ? pixels(s.delta) : 0, horizontal ? 0 : pixels(s.delta)));
       }
     }
   }
@@ -335,6 +421,16 @@ async function stopOnDialog(action: () => Promise<void>): Promise<void> {
     await action();
   } catch (error) {
     if (!(error instanceof DialogOpened)) throw error;
+  }
+}
+
+/** Refuses points outside the visible page, which would land on Chrome's own window or nowhere. */
+async function inView(page: Page, points: Point[]): Promise<void> {
+  const view = await viewport(page);
+  for (const p of points) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x >= view.width || p.y >= view.height) {
+      throw new Error(`(${p.x}, ${p.y}) is outside the visible page, which is ${view.width} x ${view.height} CSS pixels from its top-left corner. Take a screenshot to find the spot.`);
+    }
   }
 }
 
