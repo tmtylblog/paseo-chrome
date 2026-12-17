@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import type { Locator } from "./browser-types";
+import type { ElementHandle, Frame, Locator, Page } from "./browser-types";
 import type { JsonRpcMessage } from "../chrome-bridge";
 import type { SettingsStore } from "../settings";
 import { toolError } from "../tab-ownership";
@@ -22,7 +22,8 @@ interface ToolDef {
 }
 
 const pageId = { type: "number", description: "The tab's ID, from list_pages or new_page." };
-const uid = { type: "string", description: "The element's ref from take_snapshot, such as e12." };
+const uid = { type: "string", description: "The element's ref from take_snapshot, such as e12, or f1e3 for an element inside a frame." };
+const point = (what: string) => ({ type: "number", description: `${what}, in CSS pixels from the visible page's top-left corner: the same as pixels in take_screenshot.` });
 const account = { type: "string", description: "Account to use. Defaults to the one chosen with use_account, or the only one this project has." };
 const timeout = { type: "integer", description: "Maximum wait in milliseconds (up to 60000)." };
 const exact = { type: "boolean", description: "Type exactly, with no typos. Use for codes, URLs, emails, numbers and anything that isn't ordinary prose." };
@@ -57,7 +58,7 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   {
     name: "new_page",
     description:
-      "Open a new tab in an account's window, straight at a URL. Tabs stay open when you're done: the user closes them, so there's no tool to close one. If the account already has the most tabs allowed on that site, your project's least recently used tab there is reused for the new page instead.",
+      "Open a new tab in an account's window, straight at a URL. Tabs stay open when you're done: the user closes them, so there's no tool to close one.",
     inputSchema: schema({ url: { type: "string", description: "http, https, data: or about:blank URL." }, account, timeout }, ["url"]),
   },
   {
@@ -83,13 +84,30 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   },
   {
     name: "take_screenshot",
-    description: "Screenshot of what's visible in the tab, or of the visible part of one element. There are no full-page screenshots: they resize the page, which sites can notice. Scroll to see more.",
+    description:
+      "Screenshot of what's visible in the tab, or of the visible part of one element. There are no full-page screenshots: they resize the page, which sites can notice. Scroll to see more. One image pixel is one CSS pixel, so a spot in a whole-tab screenshot is the x, y to pass to click_at, drag and scroll_at.",
     inputSchema: schema({ pageId, uid, filePath: { type: "string", description: "Save to this file instead of returning the image." } }, ["pageId"]),
   },
   {
     name: "click",
     description: "Click an element, moving the mouse to it like a person.",
     inputSchema: schema({ pageId, uid, dblClick: { type: "boolean", description: "Double-click." } }, ["pageId", "uid"]),
+  },
+  {
+    name: "click_at",
+    description:
+      "Click at a spot in the visible page rather than on an element, for canvases, videos and streamed screens (such as a remote phone or desktop) that the snapshot can't see into. Take a screenshot first to find the spot. Use click with a uid whenever the snapshot has the element.",
+    inputSchema: schema({ pageId, x: point("Across"), y: point("Down"), dblClick: { type: "boolean", description: "Double-click." } }, ["pageId", "x", "y"]),
+  },
+  {
+    name: "drag",
+    description: "Press the mouse at (x1, y1), move to (x2, y2) with the button held, and let go, like a person dragging or swiping. For sliders, maps, canvases and streamed touch screens.",
+    inputSchema: schema({ pageId, x1: point("Start across"), y1: point("Start down"), x2: point("End across"), y2: point("End down") }, ["pageId", "x1", "y1", "x2", "y2"]),
+  },
+  {
+    name: "scroll_at",
+    description: "Turn the mouse wheel with the pointer at a spot in the visible page: roughly dy pixels down and dx pixels right (negative for up and left). For a scrolling area with no element in the snapshot, such as a canvas or a streamed screen.",
+    inputSchema: schema({ pageId, x: point("Across"), y: point("Down"), dx: { type: "number" }, dy: { type: "number" } }, ["pageId", "x", "y"]),
   },
   { name: "hover", description: "Move the mouse over an element.", inputSchema: schema({ pageId, uid }, ["pageId", "uid"]) },
   {
@@ -99,7 +117,7 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   },
   {
     name: "type_text",
-    description: "Type text into the focused element like a person (with the odd typo put right). Never for passwords: use autofill_login.",
+    description: "Type text into the focused element like a person (with the odd typo put right), including one inside a frame or a canvas that listens for keys. Never for passwords: use autofill_login.",
     inputSchema: schema({ pageId, text: { type: "string" }, submitKey: { type: "string", description: "Key to press afterwards, such as Enter." }, exact }, ["pageId", "text"]),
   },
   {
@@ -110,7 +128,7 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   },
   {
     name: "press_key",
-    description: "Press a key or combination, such as Enter, Escape, Tab or Control+A.",
+    description: "Press a key or combination, such as Enter, Escape, Tab or Control+A. It goes to whatever has focus, including inside frames.",
     inputSchema: schema({ pageId, key: { type: "string" } }, ["pageId", "key"]),
   },
   {
@@ -131,8 +149,17 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   {
     name: "evaluate_script",
     description:
-      "Run a JavaScript function in the page and return its JSON result, e.g. `() => document.title` or `(el) => el.innerText` with args. Runs in an isolated world: it sees the DOM but not the page's own variables, and leaves no trace the page can see. mainWorld: true sees the page's variables but can be noticed.",
-    inputSchema: schema({ pageId, function: { type: "string" }, args: { type: "array", items: { type: "string" }, description: "Element refs passed to the function." }, mainWorld: { type: "boolean" } }, ["pageId", "function"]),
+      "Run a JavaScript function in the page and return its JSON result, e.g. `() => document.title` or `(el) => el.innerText` with args. By default it runs in an isolated world: it sees the DOM but not the page's own variables, and leaves no trace the page can see. mainWorld: true runs it in the page's own world, where it sees the page's variables and functions (window.app and the like), but the page can notice it, so use it only when the isolated world can't do the job. It runs in the top page, or in the frame of the elements in args (refs like f1e3), or in the frame you name with frame.",
+    inputSchema: schema(
+      {
+        pageId,
+        function: { type: "string" },
+        args: { type: "array", items: { type: "string" }, description: "Element refs passed to the function, all from the same frame." },
+        mainWorld: { type: "boolean", description: "Run in the page's own world instead of the isolated one (the default). Pages can detect this." },
+        frame: { type: "string", description: "Run in this frame: its name attribute, or its number (1 for the first frame in the page). A wrong value lists the frames." },
+      },
+      ["pageId", "function"],
+    ),
   },
   {
     name: "upload_file",
@@ -174,6 +201,62 @@ const FIELD_KIND = (el: unknown): FieldKind => {
   const prose = tag === "textarea" || Boolean(e?.isContentEditable) || (tag === "input" && (type === "text" || type === "search" || type === ""));
   return { tag, password, prose };
 };
+
+/**
+ * The field that has keyboard focus, looking through every frame (out-of-process ones too) and
+ * into open shadow roots. Prefers the frame whose document has focus; without one (a window that
+ * isn't in front), the deepest focused element anywhere. To be safe, a password field focused in
+ * any frame counts as the focused field.
+ */
+async function focusedField(page: Page): Promise<FieldKind> {
+  const probe = `(() => {
+    const kind = (${FIELD_KIND.toString()});
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    const tag = (el && el.tagName || "").toLowerCase();
+    return { focus: document.hasFocus(), inner: tag === "iframe" || tag === "frame", kind: kind(el) };
+  })()`;
+  const found = (await Promise.all(page.frames().map((frame) => frame.evaluate(probe).catch(() => null)))).filter(Boolean) as {
+    focus: boolean;
+    inner: boolean;
+    kind: FieldKind;
+  }[];
+  const fields = found.filter((f) => !f.inner && f.kind.tag && f.kind.tag !== "body" && f.kind.tag !== "html");
+  const field = fields.find((f) => f.focus) ?? fields[0] ?? found[0];
+  if (fields.some((f) => f.kind.password)) return { ...(field?.kind ?? { tag: "", prose: false }), password: true };
+  return field?.kind ?? { tag: "", password: false, prose: false };
+}
+
+/**
+ * The frame evaluate_script runs in: the one named by `frame` (its name attribute, or its number
+ * among the page's frames), else the frame of the elements passed in, else the top page.
+ */
+async function scriptFrame(page: Page, frame: unknown, handles: ElementHandle[]): Promise<Frame> {
+  const owners = await Promise.all(handles.map((handle) => handle.ownerFrame()));
+  const children = page.frames().filter((f) => f !== page.mainFrame());
+  let chosen: Frame | undefined;
+  if (frame !== undefined && frame !== null && String(frame).trim() !== "") {
+    const wanted = String(frame).trim();
+    chosen = /^\d+$/.test(wanted) ? children[Number(wanted) - 1] : children.find((f) => f.name() === wanted);
+    if (!chosen) {
+      const list = children.map((f, i) => `${i + 1}: ${f.name() ? `"${f.name()}" ` : ""}${f.url().slice(0, 120)}`).join("; ");
+      throw new Error(`The page has no frame "${wanted}". ${children.length ? `Its frames: ${list}.` : "It has no frames."}`);
+    }
+  } else {
+    chosen = owners.find(Boolean) ?? page.mainFrame();
+  }
+  if (owners.some((owner) => owner && owner !== chosen)) throw new Error("The elements in args must all be in the frame the script runs in.");
+  return chosen;
+}
+
+function pointArg(args: Args, xKey: string, yKey: string): { x: number; y: number } {
+  const x = Number(args[xKey]);
+  const y = Number(args[yKey]);
+  if (args[xKey] === undefined || args[yKey] === undefined || !Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new Error(`Pass ${xKey} and ${yKey}: a spot in the visible page in CSS pixels, read from take_screenshot.`);
+  }
+  return { x, y };
+}
 
 /**
  * Ordinary prose, where a typo now and then is natural. Codes, URLs, emails, numbers, file paths
@@ -358,7 +441,8 @@ export class AgentChromeTools {
           clip = { x, y, width: Math.min(view.width, box.x + box.width) - x, height: Math.min(view.height, box.y + box.height) - y };
           if (clip.width < 1 || clip.height < 1) throw new Error(`${args.uid} is out of view. Scroll to it first.`);
         }
-        const image = await page.screenshot({ ...(clip ? { clip } : {}), timeout: MAX_TIMEOUT_MS });
+        // CSS scale, so an image pixel is a CSS pixel and a spot in it is what click_at takes.
+        const image = await page.screenshot({ ...(clip ? { clip } : {}), scale: "css", timeout: MAX_TIMEOUT_MS });
         if (typeof args.filePath === "string") {
           writeFileSync(args.filePath, image);
           return text(`Saved the screenshot to ${args.filePath}.`);
@@ -368,6 +452,25 @@ export class AgentChromeTools {
       case "click":
         await act(() => this.deps.input.click(page, win, this.element(tracked, args.uid), { clickCount: args.dblClick ? 2 : 1 }));
         return text(`Clicked ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
+      case "click_at": {
+        const at = pointArg(args, "x", "y");
+        await act(() => this.deps.input.clickAt(page, win, at, { clickCount: args.dblClick ? 2 : 1 }));
+        return text(`Clicked at (${at.x}, ${at.y}) in tab ${tracked.id}.${dialogNote(tracked)}`);
+      }
+      case "drag": {
+        const from = pointArg(args, "x1", "y1");
+        const to = pointArg(args, "x2", "y2");
+        await act(() => this.deps.input.drag(page, win, from, to));
+        return text(`Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y}) in tab ${tracked.id}.${dialogNote(tracked)}`);
+      }
+      case "scroll_at": {
+        const at = pointArg(args, "x", "y");
+        const dx = args.dx === undefined ? 0 : Number(args.dx);
+        const dy = args.dy === undefined ? 0 : Number(args.dy);
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) throw new Error("Pass dx or dy: a non-zero number of pixels.");
+        await act(() => this.deps.input.scrollAt(page, win, at, dx, dy));
+        return text(`Scrolled at (${at.x}, ${at.y}) in tab ${tracked.id}.${dialogNote(tracked)}`);
+      }
       case "hover":
         await act(() => this.deps.input.hover(page, win, this.element(tracked, args.uid)));
         return text(`The mouse is over ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
@@ -398,7 +501,7 @@ export class AgentChromeTools {
       }
       case "type_text": {
         const value = String(args.text ?? "");
-        const field = (await page.evaluate(`(${FIELD_KIND.toString()})(document.activeElement)`)) as FieldKind;
+        const field = await focusedField(page);
         if (field.password) throw new Error(NO_PASSWORDS);
         const typos = !args.exact && field.prose && looksLikeProse(value);
         await act(async () => {
@@ -451,9 +554,10 @@ export class AgentChromeTools {
         if (!source.trim()) throw new Error("Pass the function to run.");
         const refs = Array.isArray(args.args) ? args.args.map(String) : [];
         const handles = await Promise.all(refs.map((ref) => this.element(tracked, ref).elementHandle({ timeout: 10_000 })));
+        const frame = await scriptFrame(page, args.frame, handles);
         // The agent's source becomes a function inside the page, never in the daemon, and is called
         // there with the elements.
-        const fn = await page.evaluateHandle(`(${source})`, undefined, undefined, !args.mainWorld);
+        const fn = await frame.evaluateHandle(`(${source})`, undefined, undefined, !args.mainWorld);
         let result: unknown;
         try {
           result = await fn.evaluate((f, elements) => {
@@ -542,7 +646,8 @@ export class AgentChromeTools {
   }
 
   private element(tracked: TrackedPage, ref: unknown): Locator {
-    if (typeof ref !== "string" || !/^[a-z]*\d+$/i.test(ref)) throw new Error("Pass the element's ref from take_snapshot, such as e12.");
+    // Refs inside frames carry the frame first, such as f1e3; Patchright finds those too, out-of-process frames included.
+    if (typeof ref !== "string" || !/^(?:f\d+)?[a-z]*\d+$/i.test(ref)) throw new Error("Pass the element's ref from take_snapshot, such as e12 or f1e3.");
     return tracked.page.locator(`aria-ref=${ref}`);
   }
 

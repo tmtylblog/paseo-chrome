@@ -15,7 +15,7 @@ export interface WindowInfo {
 /** A mouse step at a screen position in physical pixels. Every step carries the pointer's position. */
 export type MouseStep =
   | { at: number; op: "move" | "down" | "up"; x: number; y: number }
-  | { at: number; op: "wheel"; delta: number; x: number; y: number };
+  | { at: number; op: "wheel" | "hwheel"; delta: number; x: number; y: number };
 
 /** The foreground window, its process, and the helper's clock (ms), for settle(). */
 export interface Foreground {
