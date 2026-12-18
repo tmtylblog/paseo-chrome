@@ -189,13 +189,15 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
-  return () => {
+  // Paseo waits for this (up to 2 seconds) before it kills the plugin, so the account browsers get
+  // to close cleanly and Chrome records a clean exit.
+  return async () => {
     removeHook();
     stopHealth();
     endpoint?.close();
     bridge.stop();
     windows?.stop();
-    void browsers.closeAll();
+    await browsers.closeAll();
   };
 }
 

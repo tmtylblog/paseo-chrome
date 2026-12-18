@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Account } from "./accounts";
@@ -100,6 +100,34 @@ export const PLAYWRIGHT_DISABLED_FEATURES = [
  * which Agent Chrome doesn't use.)
  */
 export const AGENT_CHROME_DISABLED_FEATURES = PLAYWRIGHT_DISABLED_FEATURES.filter((feature) => feature !== "ThirdPartyStoragePartitioning");
+
+/**
+ * Marks the profile's last session as ended cleanly before Chrome starts on it, so Chrome doesn't
+ * show its "Restore pages?" bubble. While it runs, Chrome keeps `profile.exit_type` at "Crashed" in
+ * the profile's Preferences and only writes "Normal" when it closes cleanly, so a browser that was
+ * killed (Paseo restarting, a crash, Task Manager) would open its next session with that bubble: a
+ * window of its own, titled "Restore pages?". Old tabs aren't restored either way; this only sets
+ * the two fields, and leaves a Preferences file it can't read as it is. True if it changed the file.
+ *
+ * Measured on Chrome 159 (PR #11): a hard-killed profile opened with the bubble; with these two
+ * fields set first, it opened without it. `--hide-crash-restore-bubble` isn't used: a launch switch
+ * is one more thing a page could notice, and this needs none.
+ */
+export function markCleanExit(dir: string): boolean {
+  const file = join(dir, "Default", "Preferences");
+  if (!existsSync(file)) return false;
+  const prefs = JSON.parse(readFileSync(file, "utf8")) as { profile?: Record<string, unknown> };
+  if (!prefs || typeof prefs !== "object") throw new Error("Preferences isn't a JSON object");
+  const profile = (prefs.profile && typeof prefs.profile === "object" ? prefs.profile : (prefs.profile = {})) as Record<string, unknown>;
+  if (profile.exit_type === "Normal" && profile.exited_cleanly === true) return false;
+  profile.exit_type = "Normal";
+  profile.exited_cleanly = true;
+  // Written next to it and renamed over it, so a failed write never leaves a broken Preferences.
+  const temporary = `${file}.agent-chrome-${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(prefs));
+  renameSync(temporary, file);
+  return true;
+}
 
 /**
  * Gives a new profile the account's name and a strong theme colour before Chrome first opens it, so
