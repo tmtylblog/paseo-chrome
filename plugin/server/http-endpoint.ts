@@ -7,6 +7,11 @@ import { TAB_GROUPS_EXTENSION_ORIGIN } from "./tab-groups";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 /** Agents send their project name here so their tabs can be grouped. */
 export const PROJECT_HEADER = "x-paseo-project";
+/**
+ * Set on an agent's agent_chrome server when the user picked one Agent Chrome account (or scratch)
+ * for its Paseo session: the account name, URL-encoded. Its tools are then kept to that one account.
+ */
+export const ACCOUNT_HEADER = "x-paseo-account";
 /** Agent Chrome's MCP server, next to the chrome tools' /mcp. */
 export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
 /**
@@ -15,7 +20,8 @@ export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
  */
 export const SEPARATE_AGENT_CHROME_HEADER = "x-paseo-agent-chrome";
 
-type Handle = (message: JsonRpcMessage, project: string | null) => Promise<JsonRpcMessage | null>;
+/** `account` is the session's one Agent Chrome account, from ACCOUNT_HEADER, or null. */
+type Handle = (message: JsonRpcMessage, project: string | null, account?: string | null) => Promise<JsonRpcMessage | null>;
 
 interface EndpointOptions {
   token: string;
@@ -121,8 +127,10 @@ async function serve(request: IncomingMessage, response: ServerResponse, options
 
   const header = request.headers[PROJECT_HEADER];
   const project = typeof header === "string" && header ? decodeURIComponent(header) : null;
+  const accountHeader = request.headers[ACCOUNT_HEADER];
+  const account = typeof accountHeader === "string" && accountHeader ? decodeURIComponent(accountHeader) : null;
   const messages = (Array.isArray(body) ? body : [body]) as JsonRpcMessage[];
-  const replies = (await Promise.all(messages.map((message) => handle(message, project)))).filter(
+  const replies = (await Promise.all(messages.map((message) => handle(message, project, account)))).filter(
     (reply): reply is JsonRpcMessage => reply !== null,
   );
   if (replies.length === 0) {

@@ -18,7 +18,19 @@ import { HumanInput } from "../server/agent-chrome/input";
 import { Pacing } from "../server/agent-chrome/pacing";
 import { parsePcSettings, PcSettings } from "../server/agent-chrome/pc-settings";
 import type { MouseStep, WindowControl } from "../server/agent-chrome/windows";
+import {
+  APPLIED_KEY,
+  appliedValue,
+  BROWSER_KEY,
+  type BrowserPlan,
+  parseBrowserChoice,
+  type PlanInputs,
+  planBrowsers,
+  readBrowserSetting,
+  recordApplied,
+} from "../server/browser-choice";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
+import { ACCOUNT_HEADER, PROJECT_HEADER } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
 
 function seeded(seed = 7) {
@@ -94,6 +106,134 @@ describe("agent guidance", () => {
     assert.doesNotMatch(both, /for all web browsing/);
     const alone = String(withRealChrome(base, real).systemPrompt);
     assert.match(alone, /chrome` MCP tools for all web browsing/);
+  });
+});
+
+describe("a browser picked for one session (workspace metadata)", () => {
+  const work: Account = { name: "work", color: "#000000", projects: ["P"] };
+  const edp: Account = { name: "edp", color: "#000000", projects: ["Other"] };
+  const inputs = (overrides: Partial<PlanInputs> = {}): PlanInputs => ({
+    projectAccounts: [work],
+    knownAccounts: [work, edp],
+    agentChromeAvailable: true,
+    everydayEnabled: false,
+    log: () => {},
+    ...overrides,
+  });
+  const summary = (plan: BrowserPlan) => ({ everyday: plan.everyday, agentChrome: plan.agentChrome.map((a) => a.name), only: plan.only });
+
+  it("reads the folder tree's values, and treats anything else as the project's default", () => {
+    assert.deepEqual(parseBrowserChoice("everyday"), { kind: "everyday" });
+    assert.deepEqual(parseBrowserChoice("scratch"), { kind: "scratch" });
+    assert.deepEqual(parseBrowserChoice("account:edp"), { kind: "account", account: "edp" });
+    for (const other of [undefined, null, "", "account:", "chrome", 3, { kind: "everyday" }]) {
+      assert.deepEqual(parseBrowserChoice(other), { kind: "project" }, JSON.stringify(other));
+    }
+  });
+
+  it("keeps today's behaviour without a choice: the project's accounts, plus everyday Chrome only where switched on", () => {
+    const off = planBrowsers(parseBrowserChoice(undefined), inputs());
+    assert.deepEqual(summary(off), { everyday: false, agentChrome: ["work"], only: null });
+    assert.equal(appliedValue(off.choice, { everyday: false, agentChrome: ["work"] }), "project:work");
+    const on = planBrowsers(parseBrowserChoice(undefined), inputs({ everydayEnabled: true, projectAccounts: [work, edp] }));
+    assert.deepEqual(summary(on), { everyday: true, agentChrome: ["work", "edp"], only: null });
+    assert.equal(appliedValue(on.choice, { everyday: true, agentChrome: ["work", "edp"] }), "everyday+project:work,edp");
+  });
+
+  it("everyday: only the everyday Chrome, even where the project switched it off, and no Agent Chrome", () => {
+    const plan = planBrowsers(parseBrowserChoice("everyday"), inputs({ everydayEnabled: false }));
+    assert.deepEqual(summary(plan), { everyday: true, agentChrome: [], only: null });
+    assert.equal(appliedValue(plan.choice, { everyday: true, agentChrome: [] }), "everyday");
+    // With no Agent Chrome the chrome tools get the guidance that sends all web work to them.
+    const base = { provider: "claude", cwd: "C:\\x" } as unknown as Parameters<typeof withRealChrome>[0];
+    const prompt = String(withRealChrome(base, { url: "u", token: "t", project: "P", toolNames: [], preapprove: false, askBeforeRiskyTools: true, agentChrome: plan.agentChrome.length > 0 }).systemPrompt);
+    assert.match(prompt, /chrome` MCP tools for all web browsing/);
+  });
+
+  it("account:<name>: Agent Chrome kept to that one account, even one the project's list leaves out, and no everyday Chrome", () => {
+    const plan = planBrowsers(parseBrowserChoice("account:edp"), inputs({ everydayEnabled: true }));
+    assert.deepEqual(summary(plan), { everyday: false, agentChrome: ["edp"], only: "edp" });
+    assert.equal(appliedValue(plan.choice, { everyday: false, agentChrome: ["edp"] }), "account:edp");
+  });
+
+  it("scratch: Agent Chrome with only the scratch profile, and no everyday Chrome", () => {
+    const plan = planBrowsers(parseBrowserChoice("scratch"), inputs({ everydayEnabled: true }));
+    assert.deepEqual(summary(plan), { everyday: false, agentChrome: ["scratch"], only: "scratch" });
+    assert.equal(appliedValue(plan.choice, { everyday: false, agentChrome: ["scratch"] }), "scratch");
+  });
+
+  it("falls back to the project's default, saying why, for an unknown account or where Agent Chrome is off", () => {
+    const logged: string[] = [];
+    const unknown = planBrowsers(parseBrowserChoice("account:nobody"), inputs({ log: (m) => logged.push(m) }));
+    assert.deepEqual(summary(unknown), { everyday: false, agentChrome: ["work"], only: null });
+    assert.equal(appliedValue(unknown.choice, { everyday: false, agentChrome: ["work"] }), "project:work");
+    assert.match(logged[0], /"nobody".*doesn't have; using the project's default/);
+    const offHere = inputs({ agentChromeAvailable: false, projectAccounts: [], knownAccounts: [], everydayEnabled: true, log: (m) => logged.push(m) });
+    assert.deepEqual(summary(planBrowsers(parseBrowserChoice("account:edp"), offHere)), { everyday: true, agentChrome: [], only: null });
+    assert.deepEqual(summary(planBrowsers(parseBrowserChoice("scratch"), offHere)), { everyday: true, agentChrome: [], only: null });
+    assert.equal(logged.length, 3);
+  });
+
+  it("records none when no browser tools were added", () => {
+    for (const choice of ["everyday", "scratch", "account:edp", undefined]) {
+      assert.equal(appliedValue(parseBrowserChoice(choice), { everyday: false, agentChrome: [] }), "none");
+    }
+  });
+
+  it("gives a session set to one account its header and guidance naming only that account", () => {
+    const base = { provider: "claude", cwd: "C:\\x" } as unknown as Parameters<typeof withAgentChrome>[0];
+    const options = { url: "u", token: "t", project: "P", toolNames: AGENT_CHROME_TOOL_NAMES, preapprove: false, askBeforeRiskyTools: true };
+    const chosen = withAgentChrome(base, { ...options, accounts: ["edp"], only: "edp" });
+    const headers = (chosen.mcpServers?.agent_chrome as { headers: Record<string, string> }).headers;
+    assert.equal(headers[ACCOUNT_HEADER], "edp");
+    assert.equal(headers[PROJECT_HEADER], "P", "tabs and per-project state still key on the project");
+    assert.match(String(chosen.systemPrompt), /set this session to one account, the only one it can use: edp\./);
+    const scratch = String(withAgentChrome(base, { ...options, accounts: ["scratch"], scratch: true, only: "scratch" }).systemPrompt);
+    assert.match(scratch, /set this session to the scratch profile/);
+    assert.match(scratch, /Never sign in to anything there/);
+    const plain = withAgentChrome(base, { ...options, accounts: ["work"] });
+    assert.equal((plain.mcpServers?.agent_chrome as { headers: Record<string, string> }).headers[ACCOUNT_HEADER], undefined);
+  });
+
+  it("reads the choice from the workspace, falling back to the default on any error, and records what applied without waiting", async () => {
+    const writes: Record<string, unknown>[] = [];
+    const logged: string[] = [];
+    const log = (m: string) => logged.push(m);
+    const workspaces = (metadata: Record<string, unknown> | null, fail?: "read" | "write", noSetter = false) => ({
+      ref: (id: string) => {
+        assert.equal(id, "ws-1");
+        return {
+          refresh: async () => {
+            if (fail === "read") throw new Error("Update the host to use metadata.");
+            return { metadata };
+          },
+          ...(noSetter
+            ? {}
+            : {
+                setMetadata: async (patch: Record<string, unknown>) => {
+                  if (fail === "write") throw new Error("Update the host to use metadata.");
+                  writes.push(patch);
+                },
+              }),
+        };
+      },
+    });
+    assert.equal(await readBrowserSetting(workspaces({ [BROWSER_KEY]: "account:edp", other: 1 }), "ws-1", log), "account:edp");
+    assert.equal(await readBrowserSetting(workspaces(null), "ws-1", log), undefined);
+    assert.equal(await readBrowserSetting(workspaces({}, "read"), "ws-1", log), undefined);
+    assert.match(logged.at(-1)!, /using the project's default/);
+    assert.equal(await readBrowserSetting(workspaces({ [BROWSER_KEY]: "scratch" }), null, log), undefined, "no workspace, no choice");
+
+    recordApplied(workspaces({}), "ws-1", "account:edp", log);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [{ [APPLIED_KEY]: "account:edp" }]);
+    recordApplied(workspaces({}, "write"), "ws-1", "none", log);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(logged.at(-1)!, /Couldn't record the browser used in workspace ws-1/);
+    recordApplied(workspaces({}, undefined, true), "ws-1", "none", log);
+    recordApplied({ ref: () => { throw new Error("no such workspace"); } }, "ws-1", "none", log);
+    assert.match(logged.at(-1)!, /no such workspace/);
+    assert.equal(writes.length, 1);
   });
 });
 

@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AGENT_CHROME_SERVER_NAME, CHROME_MCP_SERVER_NAME, withAgentChrome, withRealChrome } from "./server/agent-config";
-import { AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
+import { type Account, AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
 import { AccountBrowsers } from "./server/agent-chrome/browsers";
 import { createAgentChromeHandler } from "./server/agent-chrome/handler";
 import { startDailyHealth } from "./server/agent-chrome/health";
@@ -12,6 +12,7 @@ import { Pacing } from "./server/agent-chrome/pacing";
 import { PcSettings } from "./server/agent-chrome/pc-settings";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
+import { appliedValue, parseBrowserChoice, planBrowsers, readBrowserSetting, recordApplied } from "./server/browser-choice";
 import { ChromeBridge } from "./server/chrome-bridge";
 import { chromeMcpCommand } from "./server/chrome-mcp";
 import { createHandler } from "./server/handler";
@@ -107,31 +108,52 @@ export default function contribute(server: PluginServerContext) {
       log(`Skipping browser tools for ${config.provider} agent: ${String(error)}`);
       return request;
     }
+    // By default every project gets Agent Chrome where it runs (its accounts, or scratch), and it's
+    // where web work goes; the everyday Chrome is only added where the user switched it on. The user
+    // can pick another browser for one session (workspace) in its metadata (see browser-choice.ts).
+    const rawWorkspaceId = (request as { workspaceId?: unknown }).workspaceId;
+    const workspaceId = typeof rawWorkspaceId === "string" && rawWorkspaceId ? rawWorkspaceId : null;
+    const choice = parseBrowserChoice(await readBrowserSetting(paseo.workspaces, workspaceId, log));
+    settings.remember(project);
+    const projectAccounts = accounts.forProject(project);
+    const plan = planBrowsers(choice, {
+      projectAccounts,
+      knownAccounts: accounts.all(),
+      agentChromeAvailable: projectAccounts.length > 0,
+      everydayEnabled: settings.isProjectEnabled(project),
+      log,
+    });
+    if (plan.choice.kind !== "project") log(`This session's browser choice applies to the ${config.provider} agent in ${project}: ${appliedValue(plan.choice, { everyday: plan.everyday, agentChrome: plan.agentChrome.map((a) => a.name) })}`);
+    else if (!plan.everyday) log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
+
     let next = request;
-    // Every project gets Agent Chrome where it runs (its accounts, or scratch), and it's where web
-    // work goes; the everyday Chrome is only added where the user switched it on.
-    const agentChromeHere = accounts.forProject(project).length > 0;
-    try {
-      next = await addRealChrome(next, project, agentChromeHere);
-    } catch (error) {
-      // Never block agent creation on the browser.
-      log(`Skipping Chrome tools for ${config.provider} agent: ${String(error)}`);
+    let everydayAdded = false;
+    let agentChromeAdded: string[] = [];
+    if (plan.everyday) {
+      try {
+        next = await addRealChrome(next, project, plan.agentChrome.length > 0);
+        everydayAdded = true;
+      } catch (error) {
+        // Never block agent creation on the browser.
+        log(`Skipping Chrome tools for ${config.provider} agent: ${String(error)}`);
+      }
     }
-    try {
-      next = await addAgentChrome(next, project);
-    } catch (error) {
-      log(`Skipping Agent Chrome tools for ${config.provider} agent: ${String(error)}`);
+    if (plan.agentChrome.length > 0) {
+      try {
+        next = await addAgentChrome(next, project, plan.agentChrome, plan.only);
+        agentChromeAdded = plan.agentChrome.map((account) => account.name);
+      } catch (error) {
+        log(`Skipping Agent Chrome tools for ${config.provider} agent: ${String(error)}`);
+      }
     }
+    // For the folder tree to show; never waited for.
+    recordApplied(paseo.workspaces, workspaceId, appliedValue(plan.choice, { everyday: everydayAdded, agentChrome: agentChromeAdded }), log);
     return next;
   });
 
+  /** Adds the user's everyday Chrome (the chrome server). `agentChrome`: the agent gets Agent Chrome too. */
   async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string, agentChromeHere: boolean): Promise<T> {
     const { config } = request;
-    settings.remember(project);
-    if (!settings.isProjectEnabled(project)) {
-      log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
-      return request;
-    }
     const { url } = await endpointReady;
     const session = await withTimeout(bridge.ensureStarted(), STARTUP_WAIT_MS);
     bridge.connectToChrome();
@@ -155,11 +177,17 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
-  /** Adds Agent Chrome: the accounts that list the project, or the scratch profile. */
-  async function addAgentChrome<T extends { config: Parameters<typeof withAgentChrome>[0] }>(request: T, project: string): Promise<T> {
+  /**
+   * Adds Agent Chrome with `profiles`: the accounts that list the project, or the scratch profile,
+   * or the one the user picked for the session (`only`, which the tools then enforce).
+   */
+  async function addAgentChrome<T extends { config: Parameters<typeof withAgentChrome>[0] }>(
+    request: T,
+    project: string,
+    profiles: Account[],
+    only: string | null,
+  ): Promise<T> {
     const { config } = request;
-    const profiles = accounts.forProject(project);
-    if (profiles.length === 0) return request;
     const allowed = profiles.map((account) => account.name);
     const scratch = profiles.every((account) => account.scratch);
     const { url } = await endpointReady;
@@ -185,6 +213,7 @@ export default function contribute(server: PluginServerContext) {
         scratch,
         focusNever: pc.focusNever(),
         allowPaseoBrowser,
+        ...(only ? { only } : {}),
       }),
     };
   }
