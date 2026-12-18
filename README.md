@@ -63,6 +63,10 @@ A second browser for agents only, next to the mode above, which it doesn't chang
 
 **One window per account.** An account's browser opens one window, and every page any agent opens on that account after that is a new tab in it, in either focus mode. Agents sharing an account share its browser and window. There's no limit on tabs. If a profile is already open in another Chrome (from its sign-in shortcut, say), Agent Chrome doesn't try to start it, and the agent is told to ask you to close that window.
 
+**Popups become tabs.** A page's popup that opens in a window of its own (a `window.open` with a size, which is how sign-in and "open in a small window" popups work) is moved into the account's window as a tab and becomes its showing tab. It keeps its link to the page that opened it, so sign-in popups still report back. Links that open a new tab were already tabs in the same window. The helper extension (see focus "never" below) does the move with Chrome's `chrome.tabs.move`, since DevTools can't move tabs between windows. Nothing is closed: Chrome closes the emptied popup window by itself. A normal window you open yourself (Ctrl+N) is left alone. With focus "never", Chrome's popup window still flashes once as it appears, as before, then goes.
+
+**No "Restore pages?" window.** Agent Chrome closes each account's browser cleanly when Paseo stops or restarts. If a browser is killed instead (Paseo killed from Task Manager, a crash), Chrome would come back with its "Restore pages?" bubble, a separate window of its own. So before starting a browser, Agent Chrome marks the profile's last session as ended cleanly (`profile.exit_type` in its Preferences file). Old tabs are never restored either way.
+
 It's the real Google Chrome installed on the PC, started by [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs) (a patched Playwright) with settings measured against an untouched Chrome:
 
 - No "controlled by automated test software" or debugging bar, and `navigator.webdriver` is false.
@@ -104,7 +108,7 @@ Normally Agent Chrome brings the account's window to the front before acting, so
 Agents never close Agent Chrome tabs; you close them when you're done, which also makes it easy to tell the windows apart.
 
 - There's no tool to close a tab. An agent that tries `close_page` is told to leave the tab open. Agents are told to reuse a tab they opened with `navigate_page` rather than open more.
-- Nothing in the plugin closes a page on its own: switching accounts, idle time and focus "never" leave every tab where it is. Tabs only go when you close them, or when Paseo's daemon stops and the browsers close with it.
+- Nothing in the plugin closes a page on its own: switching accounts, idle time and focus "never" leave every tab where it is. Tabs only go when you close them, or when Paseo stops and the browsers close cleanly with it. Popups are moved into the account's window, never closed.
 - No blank tabs. `use_account` only picks the account; its browser starts with the agent's first `new_page` already in it, and Chrome's own startup tab is closed once that page is open. Every tab opens straight at its page, never as a blank tab first. Closing the last tab yourself closes that browser, and the next `new_page` starts it again.
 - A page that opens an alert while it loads is held for `handle_dialog`, as on any other page.
 

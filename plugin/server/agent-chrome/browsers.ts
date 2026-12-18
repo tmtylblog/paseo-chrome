@@ -2,7 +2,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Dialog, Page } from "./browser-types";
 import { agentChromeHome, profileDir, type Account } from "./accounts";
-import { launchOptions, seedProfile, windowTitle } from "./launch";
+import { launchOptions, markCleanExit, seedProfile, windowTitle } from "./launch";
 import { TabHelper, writeTabHelper } from "./tab-helper";
 import type { Foreground, Presented, WindowControl } from "./windows";
 
@@ -14,7 +14,7 @@ export interface TrackedPage {
   owner: string | null;
   /** A dialog the page is waiting on, until handle_dialog answers it. */
   dialog: Dialog | null;
-  /** The account's window it's a tab of, when known; null for popups and when it can't be found. */
+  /** The account's window it's a tab of, when known; null when it can't be found. */
   hwnd: number | null;
   /** When a tool last used it (ms), so show_window can pick the project's latest tab. */
   lastUsed: number;
@@ -41,6 +41,11 @@ export type Launch = (dir: string, options: ReturnType<typeof launchOptions>) =>
 
 /** Pages can open popups a moment after an action; look again this much later. */
 const LATE_SETTLE_MS = 1500;
+/**
+ * How long closeAll waits for the browsers to close. Paseo gives a stopping plugin 2 seconds before
+ * it kills the process; a browser closes in about 0.3 seconds (measured).
+ */
+const CLOSE_WAIT_MS = 1500;
 
 /** A tab with nothing in it: Chrome's start-up tab, or a new-tab page. */
 export function isBlank(url: string): boolean {
@@ -59,7 +64,15 @@ export function isBlank(url: string): boolean {
  * Tabs are never closed here: the user closes them. Every tab opens straight at its page (never a
  * blank tab that's then navigated), and Chrome's own blank start-up tab is closed only once the
  * first real tab exists, so the browser always has at least one real tab and never ends up with
- * blank ones. Tabs Chrome restores at start-up are left alone.
+ * blank ones. Tabs Chrome restores at start-up are left alone. The browsers are closed, cleanly,
+ * only when the plugin stops (closeAll).
+ *
+ * A page's popups don't get a window of their own either: a popup that opens in another window (a
+ * window.open with a size, a sign-in popup) is moved into the account's window as a tab by the tab
+ * helper (adoptPopup), keeping its opener. A normal window someone opened by hand is left alone.
+ *
+ * Chrome is told its last session ended cleanly before it starts (markCleanExit), so a browser that
+ * was killed rather than closed doesn't come back with a "Restore pages?" window.
  *
  * Pages get IDs that are unique across accounts. A page belongs to the project that opened it, and
  * popups belong to whoever owns the page that opened them.
@@ -214,9 +227,13 @@ export class AccountBrowsers {
    */
   exclusive<T>(account: string, fn: () => Promise<T>, options: { foreground?: boolean } = {}): Promise<T> {
     // show_window brings the window forward on purpose, so it skips the quiet-mode clean-up.
-    const guarded = () => (options.foreground ? fn() : this.keepInBackground(account, fn));
+    return this.serial(account, () => (options.foreground ? fn() : this.keepInBackground(account, fn)));
+  }
+
+  /** Runs `fn` after whatever the account's window is busy with, and before anything queued later. */
+  private serial<T>(account: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(account) ?? Promise.resolve();
-    const run = previous.then(guarded, guarded);
+    const run = previous.then(fn, fn);
     this.locks.set(account, run.catch(() => undefined));
     return run;
   }
@@ -252,11 +269,59 @@ export class AccountBrowsers {
     }
   }
 
-  /** Stops the browsers when the daemon stops. Tabs are otherwise never closed by Agent Chrome. */
-  async closeAll(): Promise<void> {
-    const all = [...this.open.values()];
+  /**
+   * Closes the browsers when the plugin stops (Paseo stopping or restarting), cleanly, so Chrome
+   * records a clean exit. Resolves once they've closed, or after `waitMs`. Tabs are otherwise never
+   * closed by Agent Chrome.
+   *
+   * Playwright's context.close() is what closes a persistent browser cleanly and waits for it: it
+   * leaves exit_type "Normal" and resolves once Chrome has exited (about 0.3 seconds, measured).
+   * DevTools' Browser.close returns at once and Chrome only writes "Normal" seconds later, which a
+   * plugin about to be killed can't wait for.
+   */
+  async closeAll(waitMs = CLOSE_WAIT_MS): Promise<void> {
+    const all = [...this.open.entries()];
     this.open.clear();
-    await Promise.all(all.map((opening) => opening.then((o) => o.context.close()).catch(() => undefined)));
+    await Promise.all(
+      all.map(async ([name, opening]) => {
+        const closed = opening.then(
+          (open) => open.context.close().then(() => true),
+          () => true,
+        );
+        const done = await Promise.race([closed.catch(() => false), new Promise<false>((resolve) => setTimeout(() => resolve(false), waitMs).unref?.())]);
+        if (!done) this.log(`Agent Chrome's ${name} browser didn't close within ${waitMs} ms`);
+      }),
+    );
+  }
+
+  /**
+   * Moves a page's popup into the account's window as its showing tab, if it opened in another
+   * window (see TabHelper.adopt). Waits its turn behind input in progress, so a popup never swaps
+   * the showing tab in the middle of an action.
+   */
+  private async adoptPopup(account: string, page: Page, hasOpener: boolean): Promise<void> {
+    const open = await this.open.get(account)?.catch(() => null);
+    const helper = open?.helper;
+    const windowId = open?.windowId;
+    if (!helper || windowId === null || windowId === undefined) return;
+    // A new tab only gets its tab id a moment after DevTools reports it.
+    for (let attempt = 0; attempt < 10 && !page.isClosed(); attempt++) {
+      let result: string;
+      try {
+        result = await this.serial(account, () => helper.adopt(page, windowId, hasOpener));
+      } catch (error) {
+        if (!page.isClosed()) this.log(`Agent Chrome couldn't move a ${account} popup into its window: ${String(error).split("\n")[0]}`);
+        return;
+      }
+      if (result === "moved") {
+        const tracked = this.byPage.get(page);
+        if (tracked) tracked.hwnd = open.hwnd;
+        this.log(`Agent Chrome moved a ${account} popup into its window as a tab`);
+        return;
+      }
+      if (result !== "no tab") return;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
 
   /** Starts the account's browser with `firstUrl` as its first tab. */
@@ -273,6 +338,12 @@ export class AccountBrowsers {
       }
     }
     seedProfile(dir, account);
+    // A browser that was killed rather than closed would come back with a "Restore pages?" window.
+    try {
+      if (markCleanExit(dir)) this.log(`Agent Chrome's ${account.name} profile wasn't closed cleanly last time; told Chrome it was`);
+    } catch (error) {
+      this.log(`Agent Chrome couldn't mark the ${account.name} profile as closed cleanly: ${String(error).split("\n")[0]}`);
+    }
     const quiet = this.quiet();
     const before = quiet && this.windows ? await this.windows.foreground().catch(() => null) : null;
     const startedAt = Date.now();
@@ -341,12 +412,15 @@ export class AccountBrowsers {
     });
     context.on("page", (page) => {
       // Tabs from new_page are tracked there. Anything else is a popup, which belongs to whoever owns
-      // the tab that opened it, or a tab someone opened by hand, which belongs to nobody.
+      // the tab that opened it, or a tab someone opened by hand, which belongs to nobody. A popup in
+      // a window of its own is moved into the account's window.
       void page.opener().then((opener) => {
         if (this.byPage.has(page)) return;
-        if (!opener && (this.opening.get(account.name) ?? 0) > 0) return;
-        const parent = opener ? this.byPage.get(opener) : undefined;
-        this.track(page, account.name, parent?.owner ?? null);
+        if (opener || (this.opening.get(account.name) ?? 0) === 0) {
+          const parent = opener ? this.byPage.get(opener) : undefined;
+          this.track(page, account.name, parent?.owner ?? null);
+        }
+        return this.adoptPopup(account.name, page, Boolean(opener));
       });
     });
     // Tabs restored from the last session belong to nobody.
