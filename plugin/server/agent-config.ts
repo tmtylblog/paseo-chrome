@@ -1,5 +1,5 @@
 import type { PluginBeforeRequests } from "@getpaseo/plugin/server";
-import { PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER } from "./http-endpoint";
+import { ACCOUNT_HEADER, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER } from "./http-endpoint";
 
 type AgentSessionConfig = PluginBeforeRequests["agent.create"]["config"];
 
@@ -128,10 +128,23 @@ export function withRealChrome(
   };
 }
 
-function agentChromeGuidance(options: { accounts: string[]; scratch: boolean; focusNever: boolean; paseoBrowser: "off" | "allowed" | "avoid" }): string {
-  const which = options.scratch
-    ? `This project isn't on any account's list, so it gets the scratch profile: a Chrome with no logins, shared with other such projects and wiped every time it starts. Never sign in to anything there and don't enter personal details. If a task needs a login, stop and ask the user to add this project to one of their Agent Chrome accounts.`
-    : `Each account is signed in to its own logins. This project can use: ${options.accounts.join(", ")}.`;
+function agentChromeGuidance(options: {
+  accounts: string[];
+  scratch: boolean;
+  focusNever: boolean;
+  paseoBrowser: "off" | "allowed" | "avoid";
+  /** The user picked the account (or scratch) for this session. */
+  chosen: boolean;
+}): string {
+  const scratchRules =
+    "a Chrome with no logins, shared with other agents and wiped every time it starts. Never sign in to anything there and don't enter personal details.";
+  const which = options.chosen
+    ? options.scratch
+      ? `The user set this session to the scratch profile: ${scratchRules} If a task needs a login, stop and ask the user to pick an account for this session.`
+      : `The user set this session to one account, the only one it can use: ${options.accounts.join(", ")}. It's signed in to its own logins.`
+    : options.scratch
+      ? `This project isn't on any account's list, so it gets the scratch profile: ${scratchRules} If a task needs a login, stop and ask the user to add this project to one of their Agent Chrome accounts.`
+      : `Each account is signed in to its own logins. This project can use: ${options.accounts.join(", ")}.`;
   const paseoBrowser = {
     off: "Paseo's built-in browser (its browser_* tools) is switched off for you: its tabs sit in a pane the user often can't see and can't be brought to the front, so it's no use for anything the user needs to see or do.",
     avoid: "Never use Paseo's built-in browser (its browser_* tools) unless the user explicitly asks for it: its tabs sit in a pane the user often can't see and can't be brought to the front, so it's no use for anything the user needs to see or do.",
@@ -173,6 +186,11 @@ export function withAgentChrome(
     focusNever?: boolean;
     /** Leave Paseo's built-in browser tools alone (the project is on paseoBrowserProjects). */
     allowPaseoBrowser?: boolean;
+    /**
+     * The one account (or "scratch") the user picked for this agent's Paseo session; `accounts` is
+     * then just that one. Sent as ACCOUNT_HEADER so the tools keep the agent to it on every call.
+     */
+    only?: string;
   },
 ): AgentSessionConfig {
   const preapproved = options.preapprove
@@ -198,6 +216,7 @@ export function withAgentChrome(
     scratch: Boolean(options.scratch),
     focusNever: Boolean(options.focusNever),
     paseoBrowser: blocked ? "off" : options.allowPaseoBrowser ? "allowed" : "avoid",
+    chosen: Boolean(options.only),
   });
   return {
     ...(blocked ? withoutPaseoBrowser(config) : config),
@@ -210,6 +229,7 @@ export function withAgentChrome(
         headers: {
           Authorization: `Bearer ${options.token}`,
           [PROJECT_HEADER]: encodeURIComponent(options.project),
+          ...(options.only ? { [ACCOUNT_HEADER]: encodeURIComponent(options.only) } : {}),
         },
       },
     },

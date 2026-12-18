@@ -160,9 +160,22 @@ Logins stay in the profile. Google ties its Windows sessions to the device, so p
 - `click` refuses an element that something else is covering at the spot it would press (an open panel or overlay), names what's on top, and doesn't move the mouse there. The check runs in the isolated world, in the element's own frame and through shadow roots.
 - No tool limits how many tabs an account has open.
 
+### A browser per session
+
+You can pick the browser for one Paseo session (workspace) instead of the whole project. Another plugin (the folder tree) stores the pick in the workspace's metadata, and Paseo Chrome reads it when an agent is created there. It needs Paseo 0.21.6 or later; on older hosts, or if the metadata can't be read, agents get the project's default.
+
+| `paseo-chrome.browser` | What new agents in the session get |
+| --- | --- |
+| absent, or anything else | The project's default, as before |
+| `everyday` | Only your everyday Chrome, even if it's switched off for the project, with the guidance to use it for all web work. No Agent Chrome. |
+| `account:<name>` | Agent Chrome with only that account, even one whose list leaves the project out. No everyday Chrome. An unknown name gets the project's default. |
+| `scratch` | Agent Chrome with only the scratch profile. No everyday Chrome. |
+
+After deciding, the plugin writes what it applied to `paseo-chrome.applied` on the workspace, for the folder tree to show: the same values, or `project:<accounts>` / `everyday+project:<accounts>` (comma separated) when the project's default applied, or `none` when no browser tools were added. The choice is read once, when the agent is created; changing it affects new agents only.
+
 What's enforced:
 
-- **Account access.** A project only reaches accounts whose list includes it, checked on every call. A broken accounts file gives every project only scratch, not everything.
+- **Account access.** A project only reaches accounts whose list includes it, checked on every call. A broken accounts file gives every project only scratch, not everything. A session you set to one account (see [A browser per session](#a-browser-per-session)) reaches only that account, also checked on every call.
 - **Scratch holds no logins.** It's wiped every time it starts, `autofill_login` refuses it, it has no sign-in shortcut, and agents are told never to sign in or enter personal details there. That last part is guidance: an agent could still type into a sign-in form, and the login would last until scratch next starts.
 - **Signing in.** Passwords are never typed: `fill` and `type_text` refuse password fields. `autofill_login` clicks into the login field and presses 1Password's autofill shortcut (`Ctrl+\`) as real keyboard input.
 - **Bot checks.** When a page shows a CAPTCHA, Turnstile, press-and-hold or similar check, input on that tab is refused. The agent is told to stop, bring the window to you with `show_window`, and ask you in a popup to solve it, naming the PC and the window; it must never use a solving service.

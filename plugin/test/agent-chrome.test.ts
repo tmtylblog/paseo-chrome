@@ -20,7 +20,7 @@ import { Pacing } from "../server/agent-chrome/pacing";
 import { AGENT_CHROME_TOOL_NAMES, AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/tools";
 import { PowerShellWindows, quietWindow, readyWindow, type WindowControl, type WindowInfo } from "../server/agent-chrome/windows";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
-import { AGENT_CHROME_PATH, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, startMcpEndpoint } from "../server/http-endpoint";
+import { ACCOUNT_HEADER, AGENT_CHROME_PATH, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, startMcpEndpoint } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
 
 /** A seeded random source, so plan tests don't flake. */
@@ -95,6 +95,18 @@ describe("Agent Chrome accounts", () => {
       write(store, { hosts: ["AGENT-PC"], maxTabsPerSite: 5, accounts: [{ name: "only", projects: ["Other"] }] });
       assert.deepEqual(store.forProject("Other").map((a) => a.name), ["only"]);
       assert.equal(store.problem(), null);
+    }));
+
+  it("give a session the user set to one account just that account, scratch for scratch, and none once the account is gone", () =>
+    withHome(() => {
+      const store = new AccountsStore(() => {}, "agent-pc");
+      write(store, { hosts: ["AGENT-PC"], accounts: [{ name: "one", projects: ["Work App"] }, { name: "two", projects: ["Other"] }] });
+      assert.deepEqual(store.forSession("Work App").map((a) => a.name), ["one"], "no choice: the project's accounts");
+      assert.deepEqual(store.forSession("Work App", "two").map((a) => a.name), ["two"], "even an account that doesn't list the project");
+      assert.deepEqual(store.forSession("Work App", "scratch"), [SCRATCH]);
+      assert.deepEqual(store.forSession("Work App", "gone"), []);
+      write(store, { hosts: ["ANOTHER-PC"], accounts: [{ name: "two", projects: ["Other"] }] });
+      assert.deepEqual(store.forSession("Work App", "two"), [], "nothing where Agent Chrome is off");
     }));
 
   it("give every project only the scratch profile, with a reason, when the file is broken", () =>
@@ -493,8 +505,9 @@ describe("Agent Chrome tools (headless)", () => {
     utimesSync(join(home, "accounts.json"), new Date(), new Date(Date.now() + Math.random() * 100000));
   }
 
-  async function call(project: string, name: string, args: Record<string, unknown> = {}) {
-    const reply = (await handle({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, project)) as JsonRpcMessage;
+  /** `only`: the one account the user picked for the agent's session, as the account header carries it. */
+  async function call(project: string, name: string, args: Record<string, unknown> = {}, only: string | null = null) {
+    const reply = (await handle({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, project, only)) as JsonRpcMessage;
     const result = reply.result as { content: { type: string; text?: string }[]; isError?: boolean };
     return { text: result.content.map((c) => c.text ?? `[${c.type}]`).join("\n"), isError: Boolean(result.isError), content: result.content };
   }
@@ -519,6 +532,31 @@ describe("Agent Chrome tools (headless)", () => {
     const refused = await call("Project B", "use_account", { account: "beta" });
     assert.equal(refused.isError, true);
     assert.match(refused.text, /can't use an account called "beta"/);
+  });
+
+  it("keep a session set to one account to exactly that account, on every call, even one the project's list leaves out", async () => {
+    // Project B is only on alpha's list; the user set this session to beta.
+    const listed = await call("Project B", "list_accounts", {}, "beta");
+    assert.equal(listed.isError, false, listed.text);
+    assert.match(listed.text, /beta/);
+    assert.doesNotMatch(listed.text, /alpha|scratch/);
+    const refused = await call("Project B", "use_account", { account: "alpha" }, "beta");
+    assert.equal(refused.isError, true, "the project's own accounts are out of reach");
+    assert.match(refused.text, /can't use an account called "alpha"/);
+    assert.equal((await call("Project B", "use_account", { account: "beta" }, "beta")).isError, false);
+    const betaTab = await open("Project A", "/", "beta");
+    const alphaTab = await open("Project B", "/", "alpha");
+    // A tab the same project opened in another account stays out of reach of the one-account session.
+    assert.equal((await call("Project B", "take_snapshot", { pageId: alphaTab }, "beta")).isError, true);
+    assert.equal((await call("Project B", "take_snapshot", { pageId: betaTab }, "beta")).isError, true, "own-tabs still applies");
+    const opened = await call("Project B", "new_page", { url: siteUrl + "/" }, "beta");
+    assert.match(opened.text, /Opened tab \d+ in beta/, "with one account, new_page needs no account");
+    const scratch = await call("Project A", "list_accounts", {}, "scratch");
+    assert.match(scratch.text, /scratch/);
+    assert.doesNotMatch(scratch.text, /alpha|beta/);
+    const gone = await call("Project A", "list_accounts", {}, "nobody");
+    assert.equal(gone.isError, true);
+    assert.match(gone.text, /set to the "nobody" Agent Chrome account, which isn't in the accounts file any more/);
   });
 
   it("give scratch a wiped profile each start, and never autofill a login there", async () => {
@@ -775,6 +813,11 @@ describe("Agent Chrome tools (headless)", () => {
       assert.deepEqual(list.result.tools.map((t) => t.name), AGENT_CHROME_TOOL_NAMES);
       const accounts = (await (await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_accounts", arguments: {} } })).json()) as { result: { content: { text: string }[] } };
       assert.match(accounts.result.content[0].text, /alpha/);
+      const onlyBeta = (await (await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "list_accounts", arguments: {} } }, { [ACCOUNT_HEADER]: "beta" })).json()) as {
+        result: { content: { text: string }[] };
+      };
+      assert.match(onlyBeta.result.content[0].text, /beta/);
+      assert.doesNotMatch(onlyBeta.result.content[0].text, /alpha/, "the account header keeps the session to that account");
       assert.equal((await post({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { Authorization: "Bearer wrong" })).status, 401);
       assert.equal((await post({ jsonrpc: "2.0", id: 4, method: "tools/list" }, { Origin: "https://evil.example" })).status, 403);
     } finally {

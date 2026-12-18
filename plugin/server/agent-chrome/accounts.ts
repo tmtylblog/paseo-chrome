@@ -119,6 +119,19 @@ export class AccountsStore {
     return listed.length ? listed : [SCRATCH];
   }
 
+  /**
+   * Accounts one agent may use. Without `only` that's the project's (forProject). With `only`, the
+   * user picked one account (or scratch) for the agent's Paseo session, so it gets exactly that one,
+   * whether or not the account lists the project; an account the file no longer has gives none.
+   */
+  forSession(project: string, only?: string | null): Account[] {
+    if (!only) return this.forProject(project);
+    if (this.unavailable()) return [];
+    if (only === SCRATCH.name) return [SCRATCH];
+    const found = this.all().find((account) => account.name === only);
+    return found ? [found] : [];
+  }
+
   /** Whether new agents in `project` keep Paseo's built-in browser tools (see paseoBrowserProjects). */
   allowsPaseoBrowser(project: string): boolean {
     return projectMatches(project, this.config()?.paseoBrowserProjects ?? []);

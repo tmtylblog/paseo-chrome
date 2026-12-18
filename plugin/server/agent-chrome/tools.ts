@@ -299,22 +299,29 @@ export class AgentChromeTools {
 
   constructor(private readonly deps: ToolDeps) {}
 
-  async call(message: JsonRpcMessage, project: string): Promise<JsonRpcMessage> {
+  /** `account`: the one account (or scratch) the user picked for the agent's session, if any. */
+  async call(message: JsonRpcMessage, project: string, account: string | null = null): Promise<JsonRpcMessage> {
     const params = (message.params ?? {}) as { name?: unknown; arguments?: Args };
     const name = String(params.name);
     const args = params.arguments ?? {};
     try {
-      const content = await this.run(name, args, project);
+      const content = await this.run(name, args, project, account);
       return { jsonrpc: "2.0", id: message.id, result: { content } };
     } catch (error) {
       return toolError(message, conciseError(error));
     }
   }
 
-  private async run(name: string, args: Args, project: string): Promise<Content[]> {
+  private async run(name: string, args: Args, project: string, only: string | null): Promise<Content[]> {
     const unavailable = this.deps.accounts.unavailable();
     if (unavailable) throw new Error(`Agent Chrome isn't available here: ${unavailable}.`);
-    const allowed = this.deps.accounts.forProject(project);
+    // A session the user set to one account gets only that one, checked on every call like the rest.
+    const allowed = this.deps.accounts.forSession(project, only);
+    if (allowed.length === 0 && only) {
+      throw new Error(
+        `This session was set to the "${only}" Agent Chrome account, which isn't in the accounts file any more. Ask the user to pick another browser for this session.`,
+      );
+    }
     if (allowed.length === 0) throw new Error(`Agent Chrome has no profile for the "${project}" project.`);
     switch (name) {
       case "list_accounts":
