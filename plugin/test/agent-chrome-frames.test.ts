@@ -18,6 +18,9 @@ import { AGENT_CHROME_TOOLS, AgentChromeTools } from "../server/agent-chrome/too
 import type { MouseStep, WindowControl, WindowInfo } from "../server/agent-chrome/windows";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
 import { SettingsStore } from "../server/settings";
+import { guardTreeKills } from "../server/end-process";
+
+guardTreeKills();
 
 function seeded(seed = 42) {
   let s = seed;

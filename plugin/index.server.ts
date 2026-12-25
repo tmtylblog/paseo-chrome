@@ -1,4 +1,5 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { randomUUID } from "node:crypto";
+import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { AGENT_CHROME_SERVER_NAME, CHROME_MCP_SERVER_NAME, withAgentChrome, withRealChrome } from "./server/agent-config";
 import { type Account, AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
 import { AccountBrowsers } from "./server/agent-chrome/browsers";
@@ -10,6 +11,9 @@ import { loadPatchright } from "./server/agent-chrome/load-patchright";
 import { withMergedAgentChrome } from "./server/agent-chrome/merged";
 import { Pacing } from "./server/agent-chrome/pacing";
 import { PcSettings } from "./server/agent-chrome/pc-settings";
+import { Sessions } from "./server/agent-chrome/sessions";
+import { TabKeeper } from "./server/agent-chrome/tab-keeper";
+import { TabStore } from "./server/agent-chrome/tab-store";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
 import { appliedValue, parseBrowserChoice, planBrowsers, readBrowserSetting, recordApplied } from "./server/browser-choice";
@@ -18,7 +22,7 @@ import { chromeMcpCommand } from "./server/chrome-mcp";
 import { createHandler } from "./server/handler";
 import { AGENT_CHROME_PATH, startMcpEndpoint, type McpEndpoint } from "./server/http-endpoint";
 import { paseoHome, readOrCreateToken, supportsToolPreapproval } from "./server/paseo-home";
-import { projectNameFor } from "./server/project-name";
+import { listOpenSessions, projectNameFor } from "./server/project-name";
 import { SettingsStore } from "./server/settings";
 import { TabGroupHints } from "./server/tab-groups";
 import { TabOwnership } from "./server/tab-ownership";
@@ -51,10 +55,35 @@ export default function contribute(server: PluginServerContext) {
   const quiet = () => pc.focusNever();
   const windows = process.platform === "win32" ? new PowerShellWindows(agentChromeHome(), log) : null;
   // Patchright is loaded from the plugin folder at runtime, never bundled (see browser-types.ts).
-  const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log, false, windows, quiet);
+  const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log, false, windows, quiet, {
+    store: new TabStore(log),
+    keepOpen: () => accounts.keepOpen(),
+  });
+  const sessions = new Sessions();
   const agentChrome = createAgentChromeHandler(
-    new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc }),
+    new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc, sessions }),
   );
+  // Paseo hands its API to hooks rather than to the plugin, so the latest one is kept for the tab
+  // keeper. Until the first hook runs it has no list of sessions, and closes nothing on a guess.
+  let paseoApi: PluginHookContext["paseo"] | null = null;
+  const keeper = new TabKeeper({
+    browsers,
+    sessions,
+    openSessions: async () => (paseoApi ? listOpenSessions(paseoApi) : null),
+    sharedFolder: () => accounts.tabsFolder(),
+    log,
+  });
+  keeper.start();
+  const removeListeners = [
+    server.on("agent.turn_started", ({ agent }, { paseo }) => {
+      paseoApi = paseo;
+      sessions.turnStarted(agent.id, agent.workspaceId);
+    }),
+    server.on("agent.turn_ended", ({ agent }) => sessions.turnEnded(agent.id)),
+    server.on("agent.closed", ({ agent }) => sessions.turnEnded(agent.id)),
+    server.on("agent.archived", ({ agent }) => sessions.turnEnded(agent.id)),
+    server.on("workspace.archived", ({ workspace }) => sessions.archived(workspace.id)),
+  ];
   if (process.platform === "win32") {
     // Give each account's profile its name and colour now, so it looks right even if the user opens
     // it from its shortcut to sign in before any agent has used it.
@@ -96,6 +125,7 @@ export default function contribute(server: PluginServerContext) {
   bridge.ensureStarted().catch((error: unknown) => log(`Chrome MCP server didn't start: ${String(error)}`));
 
   const removeHook = server.before("agent.create", async ({ request }, { paseo }) => {
+    paseoApi = paseo;
     const { config } = request;
     if (config.internal || config.mcpServers?.[CHROME_MCP_SERVER_NAME] || config.mcpServers?.[AGENT_CHROME_SERVER_NAME]) {
       return request;
@@ -140,7 +170,7 @@ export default function contribute(server: PluginServerContext) {
     }
     if (plan.agentChrome.length > 0) {
       try {
-        next = await addAgentChrome(next, project, plan.agentChrome, plan.only);
+        next = await addAgentChrome(next, project, plan.agentChrome, plan.only, workspaceId);
         agentChromeAdded = plan.agentChrome.map((account) => account.name);
       } catch (error) {
         log(`Skipping Agent Chrome tools for ${config.provider} agent: ${String(error)}`);
@@ -186,6 +216,7 @@ export default function contribute(server: PluginServerContext) {
     project: string,
     profiles: Account[],
     only: string | null,
+    session: string | null,
   ): Promise<T> {
     const { config } = request;
     const allowed = profiles.map((account) => account.name);
@@ -213,6 +244,8 @@ export default function contribute(server: PluginServerContext) {
         scratch,
         focusNever: pc.focusNever(),
         allowPaseoBrowser,
+        // Paseo saves these with the agent, so they last as long as it does.
+        who: { session, agent: randomUUID() },
         ...(only ? { only } : {}),
       }),
     };
@@ -222,6 +255,8 @@ export default function contribute(server: PluginServerContext) {
   // to close cleanly and Chrome records a clean exit.
   return async () => {
     removeHook();
+    for (const remove of removeListeners) remove();
+    keeper.stop();
     stopHealth();
     endpoint?.close();
     bridge.stop();

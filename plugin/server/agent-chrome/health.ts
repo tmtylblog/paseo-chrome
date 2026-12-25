@@ -75,7 +75,7 @@ interface CookieRow {
 /** The parts of node:sqlite used here. */
 export interface Sqlite {
   DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => {
-    prepare(sql: string): { all(): unknown[] };
+    prepare(sql: string): { all(): unknown[]; run(...values: (string | number | bigint)[]): { changes: number | bigint } };
     close(): void;
   };
 }

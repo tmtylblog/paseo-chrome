@@ -1,8 +1,9 @@
 import type { JsonRpcMessage } from "../chrome-bridge";
+import type { AgentIdentity } from "../http-endpoint";
 import { toolError } from "../tab-ownership";
 import { AGENT_CHROME_TOOLS } from "./tools";
 
-type Handle = (message: JsonRpcMessage, project: string | null, account?: string | null) => Promise<JsonRpcMessage | null>;
+type Handle = (message: JsonRpcMessage, project: string | null, account?: string | null, who?: AgentIdentity) => Promise<JsonRpcMessage | null>;
 
 /** Agent Chrome's tools as listed on the chrome server: `agent_chrome_list_accounts` and so on. */
 export const MERGED_PREFIX = "agent_chrome_";
@@ -15,13 +16,13 @@ export const MERGED_PREFIX = "agent_chrome_";
  * goes to the chrome handler unchanged.
  */
 export function withMergedAgentChrome(chrome: Handle, agentChrome: Handle, available: (project: string) => boolean): Handle {
-  return async (message, project, account) => {
+  return async (message, project, account, who) => {
     const enabled = project !== null && available(project);
     if (message.method === "tools/call") {
       const name = (message.params as { name?: unknown } | undefined)?.name;
       if (typeof name === "string" && name.startsWith(MERGED_PREFIX)) {
         if (!enabled) return toolError(message, "Agent Chrome isn't available to this project on this PC.");
-        return agentChrome({ ...message, params: { ...message.params, name: name.slice(MERGED_PREFIX.length) } }, project, account);
+        return agentChrome({ ...message, params: { ...message.params, name: name.slice(MERGED_PREFIX.length) } }, project, account, who);
       }
       return chrome(message, project);
     }

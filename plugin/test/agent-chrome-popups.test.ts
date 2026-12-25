@@ -19,6 +19,9 @@ import { PcSettings } from "../server/agent-chrome/pc-settings";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "../server/agent-chrome/tools";
 import type { JsonRpcMessage } from "../server/chrome-bridge";
 import { SettingsStore } from "../server/settings";
+import { guardTreeKills } from "../server/end-process";
+
+guardTreeKills();
 
 function seeded(seed = 11) {
   let s = seed >>> 0;

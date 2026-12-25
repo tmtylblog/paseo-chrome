@@ -32,6 +32,9 @@ import {
 import type { JsonRpcMessage } from "../server/chrome-bridge";
 import { ACCOUNT_HEADER, PROJECT_HEADER } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
+import { guardTreeKills } from "../server/end-process";
+
+guardTreeKills();
 
 function seeded(seed = 7) {
   let s = seed >>> 0;

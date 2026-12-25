@@ -18,6 +18,10 @@ import type { BrowserContext, Page, Worker } from "./browser-types";
  * and the page keeps its opener, so sign-in popups still report back to the page that opened them.
  * Moving a tab never closes it.
  *
+ * It also puts idle tabs to sleep (chrome.tabs.discard), which DevTools can't: the tab stays in the
+ * strip and its memory is freed. To DevTools the page is gone, and waking the tab is a new page, so
+ * browsers.ts matches the two by Chrome's tab id (tabId). Discarding gives the tab a new id.
+ *
  * It has no content scripts and no web-accessible resources, so pages can't see it. The "debugger"
  * permission is only for chrome.debugger.getTargets(), which maps a DevTools target to its tab
  * without attaching to anything (no "being debugged" bar).
@@ -26,7 +30,7 @@ const MANIFEST = {
   manifest_version: 3,
   name: "Agent Chrome tabs",
   description: "Lets Agent Chrome switch tabs without bringing the window forward.",
-  version: "1.1",
+  version: "1.2",
   permissions: ["debugger"],
   background: { service_worker: "sw.js" },
 };
@@ -53,6 +57,40 @@ globalThis.agentChromeAdoptTab = async (targetId, windowId, hasOpener) => {
   await chrome.tabs.update(tabId, { active: true });
   return "moved";
 };
+globalThis.agentChromeTabId = async (targetId) => (await tabOf(targetId)) ?? null;
+// Every tab with its address, which only DevTools' target list gives without the "tabs" permission.
+globalThis.agentChromeTabs = async () => {
+  const targets = await chrome.debugger.getTargets();
+  return (await chrome.tabs.query({})).map((tab) => ({
+    tabId: tab.id,
+    url: targets.find((t) => t.tabId === tab.id)?.url ?? "",
+    asleep: tab.discarded || tab.status === "unloaded",
+  }));
+};
+// Never the showing tab, or one playing sound (a call, say).
+globalThis.agentChromeSleepTab = async (targetId) => {
+  const tabId = await tabOf(targetId);
+  if (tabId === undefined) return { refused: "no tab" };
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.active) return { refused: "showing" };
+  if (tab.audible) return { refused: "playing sound" };
+  const asleep = await chrome.tabs.discard(tabId);
+  return asleep ? { tabId: asleep.id } : { refused: "Chrome kept it awake" };
+};
+// Loads it again where it is, without making it the showing tab.
+globalThis.agentChromeWakeTab = async (tabId) => {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return false;
+  await chrome.tabs.reload(tabId);
+  return true;
+};
+// Unless it's the showing tab: then the user has clicked on it.
+globalThis.agentChromeCloseTab = async (tabId) => {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab?.active) return false;
+  if (tab) await chrome.tabs.remove(tabId);
+  return true;
+};
 // An extension API call every 20 s keeps Chrome from stopping the worker after 30 s idle.
 setInterval(() => void chrome.runtime.getPlatformInfo(), 20000);
 `;
@@ -60,7 +98,19 @@ setInterval(() => void chrome.runtime.getPlatformInfo(), 20000);
 /** What adopt() did with a page. */
 export type AdoptResult = "moved" | "in the window" | "someone's own window" | "no tab";
 
+/** A tab as Chrome has it, asleep or not. */
+export interface ChromeTab {
+  tabId: number;
+  url: string;
+  asleep: boolean;
+}
+
 interface HelperApi {
+  agentChromeTabId(targetId: string): Promise<number | null>;
+  agentChromeTabs(): Promise<ChromeTab[]>;
+  agentChromeSleepTab(targetId: string): Promise<{ tabId?: number; refused?: string }>;
+  agentChromeWakeTab(tabId: number): Promise<boolean>;
+  agentChromeCloseTab(tabId: number): Promise<boolean>;
   agentChromeShowTab(targetId: string): Promise<boolean>;
   agentChromeAdoptTab(targetId: string, windowId: number, hasOpener: boolean): Promise<AdoptResult>;
 }
@@ -109,6 +159,33 @@ export class TabHelper {
     return this.run((worker) => worker.evaluate((a) => (globalThis as unknown as HelperApi).agentChromeAdoptTab(a.targetId, a.windowId, a.hasOpener), arg));
   }
 
+  /** Chrome's id for the page's tab, which outlives the page when the tab sleeps; null if it has none yet. */
+  async tabId(page: Page): Promise<number | null> {
+    const targetId = await targetIdOf(this.context, page);
+    return this.run((worker) => worker.evaluate((id) => (globalThis as unknown as HelperApi).agentChromeTabId(id), targetId));
+  }
+
+  /** Every tab in the browser, sleeping ones too. */
+  tabs(): Promise<ChromeTab[]> {
+    return this.run((worker) => worker.evaluate(() => (globalThis as unknown as HelperApi).agentChromeTabs(), undefined));
+  }
+
+  /** Puts the page's tab to sleep: its new tab id, or why Chrome wouldn't. */
+  async sleep(page: Page): Promise<{ tabId?: number; refused?: string }> {
+    const targetId = await targetIdOf(this.context, page);
+    return this.run((worker) => worker.evaluate((id) => (globalThis as unknown as HelperApi).agentChromeSleepTab(id), targetId));
+  }
+
+  /** Loads a sleeping tab again; false if the tab is gone. */
+  wake(tabId: number): Promise<boolean> {
+    return this.run((worker) => worker.evaluate((id) => (globalThis as unknown as HelperApi).agentChromeWakeTab(id), tabId));
+  }
+
+  /** Closes a sleeping tab, which has no page to close; false if it's the showing one. */
+  close(tabId: number): Promise<boolean> {
+    return this.run((worker) => worker.evaluate((id) => (globalThis as unknown as HelperApi).agentChromeCloseTab(id), tabId));
+  }
+
   /** Runs `call` in the helper's worker, loading the helper again if Chrome stopped the worker. */
   private async run<R>(call: (worker: Worker) => Promise<R>): Promise<R> {
     const worker = this.workers().pop();
@@ -152,7 +229,7 @@ export class TabHelper {
 }
 
 /** DevTools' id for the page's target. */
-async function targetIdOf(context: BrowserContext, page: Page): Promise<string> {
+export async function targetIdOf(context: BrowserContext, page: Page): Promise<string> {
   const session = await context.newCDPSession(page);
   try {
     return ((await session.send("Target.getTargetInfo")) as { targetInfo: { targetId: string } }).targetInfo.targetId;

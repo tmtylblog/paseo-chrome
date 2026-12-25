@@ -1,16 +1,19 @@
 import { writeFileSync } from "node:fs";
 import type { ElementHandle, Frame, Locator, Page } from "./browser-types";
 import type { JsonRpcMessage } from "../chrome-bridge";
+import type { AgentIdentity } from "../http-endpoint";
 import type { SettingsStore } from "../settings";
 import { toolError } from "../tab-ownership";
 import type { Account, AccountsStore } from "./accounts";
-import type { AccountBrowsers, TrackedPage } from "./browsers";
+import { type AccountBrowsers, docOf, factsOf, type TrackedPage, unsaved, urlOf } from "./browsers";
 import { challengeMessage, detectChallenge } from "./challenge";
 import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport } from "./health";
 import type { HumanInput, WindowRef } from "./input";
 import { pcName, windowTitle } from "./launch";
 import type { Pacing } from "./pacing";
 import type { PcSettings } from "./pc-settings";
+import { Sessions } from "./sessions";
+import { abandoned, type Caller, callerKey, DEFAULT_KEEP_OPEN, freeTabs, inUseByAnother, keptForAnother, nextKeep, samePage } from "./tab-policy";
 
 type Args = Record<string, unknown>;
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -58,8 +61,16 @@ export const AGENT_CHROME_TOOLS: ToolDef[] = [
   {
     name: "new_page",
     description:
-      "Open a new tab in an account's window, straight at a URL. Tabs stay open when you're done: the user closes them, so there's no tool to close one.",
-    inputSchema: schema({ url: { type: "string", description: "http, https, data: or about:blank URL." }, account, timeout }, ["url"]),
+      "Open a URL in an account's window. If a tab that's already open there is free for it (yours or your session's on the same page, the account's shared tab for a console such as Google Cloud, or one left on that site by a session that has ended), that tab is loaded with the URL and used; otherwise a new tab opens. The reply says which tab you got. Tabs stay open while your Paseo session does, so there's no tool to close one.",
+    inputSchema: schema(
+      {
+        url: { type: "string", description: "http, https, data: or about:blank URL." },
+        account,
+        newTab: { type: "boolean", description: "Always open another tab. Only for when you need two copies of a page side by side." },
+        timeout,
+      },
+      ["url"],
+    ),
   },
   {
     name: "show_window",
@@ -280,11 +291,24 @@ export interface ToolDeps {
   pacing: Pacing;
   /** This PC's own settings (focus mode). */
   pc?: PcSettings;
+  /** Which Paseo sessions are open and working. */
+  sessions?: Sessions;
 }
 
-/** Agent Chrome never closes a tab: the user closes them, which helps them tell the windows apart. */
+/** Agents don't close tabs: tab-keeper.ts does, once the session they belong to has ended. */
 export const TABS_STAY_OPEN =
-  "Agent Chrome tabs are never closed by agents: the user closes them. Leave this tab open and carry on; reuse it with navigate_page if you need another page.";
+  "Agent Chrome tabs are never closed by agents: they stay open while your session does, sleep when idle, and are closed for you afterwards. Leave this tab open and carry on; reuse it with navigate_page if you need another page.";
+
+/** Tools that act in the page, so the agent has to have seen it as it is now. */
+const ACTS = new Set(["click", "click_at", "drag", "scroll_at", "hover", "fill", "type_text", "autofill_login", "press_key", "scroll", "upload_file"]);
+/** Tools that leave something in the page that sleeping would lose. */
+const TYPES = new Set(["fill", "type_text", "autofill_login", "upload_file", "drag"]);
+/** Tools that leave the page as it is, so they're fine on a tab kept for another session. */
+const ONLY_LOOKS = new Set(["take_snapshot", "take_screenshot", "wait_for"]);
+/** Tools an agent sees the page with. */
+const LOOKS = new Set(["take_snapshot", "take_screenshot", "navigate_page"]);
+/** With this many tabs, new_page reminds the agent to reuse them. */
+const MANY_TABS = 5;
 
 const SCRATCH_NO_LOGINS =
   "The scratch profile never holds logins, so there's nothing to sign in with. If this task needs a login, stop and ask the user to add this project to one of their Agent Chrome accounts.";
@@ -296,23 +320,31 @@ const SCRATCH_NO_LOGINS =
  */
 export class AgentChromeTools {
   private readonly current = new Map<string, string>();
+  private readonly sessions: Sessions;
 
-  constructor(private readonly deps: ToolDeps) {}
+  constructor(private readonly deps: ToolDeps) {
+    this.sessions = deps.sessions ?? new Sessions();
+  }
 
-  /** `account`: the one account (or scratch) the user picked for the agent's session, if any. */
-  async call(message: JsonRpcMessage, project: string, account: string | null = null): Promise<JsonRpcMessage> {
+  /**
+   * `account`: the one account (or scratch) the user picked for the agent's session, if any.
+   * `who`: the agent's session and ID, when known.
+   */
+  async call(message: JsonRpcMessage, project: string, account: string | null = null, who?: AgentIdentity): Promise<JsonRpcMessage> {
+    const caller: Caller = { project, session: who?.session ?? null, agent: who?.agent ?? null };
     const params = (message.params ?? {}) as { name?: unknown; arguments?: Args };
     const name = String(params.name);
     const args = params.arguments ?? {};
     try {
-      const content = await this.run(name, args, project, account);
+      const content = await this.run(name, args, caller, account);
       return { jsonrpc: "2.0", id: message.id, result: { content } };
     } catch (error) {
       return toolError(message, conciseError(error));
     }
   }
 
-  private async run(name: string, args: Args, project: string, only: string | null): Promise<Content[]> {
+  private async run(name: string, args: Args, caller: Caller, only: string | null): Promise<Content[]> {
+    const { project } = caller;
     const unavailable = this.deps.accounts.unavailable();
     if (unavailable) throw new Error(`Agent Chrome isn't available here: ${unavailable}.`);
     // A session the user set to one account gets only that one, checked on every call like the rest.
@@ -323,6 +355,8 @@ export class AgentChromeTools {
       );
     }
     if (allowed.length === 0) throw new Error(`Agent Chrome has no profile for the "${project}" project.`);
+    // canSee only lets through tabs in these accounts.
+    const accountOf = (tracked: TrackedPage) => allowed.find((a) => a.name === tracked.account)!;
     switch (name) {
       case "list_accounts":
         return text(this.describeAccounts(allowed, project));
@@ -332,24 +366,29 @@ export class AgentChromeTools {
         const chosen = this.pick(allowed, args.account, project, true);
         this.current.set(project, chosen.name);
         const opens = this.deps.browsers.isOpen(chosen.name) ? "" : " It opens with your first new_page.";
-        return text(`Using ${chosen.name}. Its window is "${windowTitle(chosen.name)}".${opens}\n\n${this.describePages(allowed, project, chosen.name)}`);
+        return text(`Using ${chosen.name}. Its window is "${windowTitle(chosen.name)}".${opens}\n\n${this.describePages(allowed, caller, chosen.name)}`);
       }
       case "close_page":
         // Gone from the tool list; refused for sessions that still have it.
         throw new Error(TABS_STAY_OPEN);
       case "list_pages":
-        return text(this.describePages(allowed, project, typeof args.account === "string" ? this.pick(allowed, args.account, project, true).name : undefined));
+        return text(this.describePages(allowed, caller, typeof args.account === "string" ? this.pick(allowed, args.account, project, true).name : undefined));
       case "new_page": {
         const url = checkUrl(args.url);
         const chosen = this.pick(allowed, args.account, project, false);
-        // Always a new tab in the account's one window; there's no tab limit.
-        const tracked = await this.deps.browsers.newPage(chosen, project, url);
+        if (!args.newTab) {
+          const reused = await this.reuse(chosen, url, caller, args);
+          if (reused) return text(`${reused}\n\n${this.describePages(allowed, caller)}`);
+        }
+        const tracked = await this.deps.browsers.newPage(chosen, project, url, caller);
         // A dialog the page opens while loading holds up loading until handle_dialog answers it.
         await this.deps.browsers.exclusive(chosen.name, async () => {
           await this.navigate(tracked, () => untilDialog(tracked, tracked.page.waitForLoadState("domcontentloaded", { timeout: timeoutOf(args) })));
         });
         const note = tracked.dialog ? dialogNote(tracked) : await this.challengeNote(tracked);
-        return text(`Opened tab ${tracked.id} in ${chosen.name}.${note}\n\n${this.describePages(allowed, project)}`);
+        const mine = this.deps.browsers.list().filter((t) => t.account === chosen.name && t.usedBy === callerKey(caller) && t.owner === project).length;
+        const many = mine >= MANY_TABS ? `\nYou have ${mine} tabs open in ${chosen.name}. Move one you've finished with to the next page with navigate_page instead of opening more.` : "";
+        return text(`Opened tab ${tracked.id} in ${chosen.name}.${note}${many}\n\n${this.describePages(allowed, caller)}`);
       }
       case "list_console_messages":
       case "get_console_message":
@@ -357,7 +396,7 @@ export class AgentChromeTools {
       case "show_window": {
         let shown: TrackedPage | undefined;
         if (args.pageId !== undefined) {
-          shown = this.page(args.pageId, allowed, project);
+          shown = this.page(args.pageId, allowed, caller, name);
         } else {
           const chosen = this.pick(allowed, args.account, project, false);
           if (!this.deps.browsers.isOpen(chosen.name)) {
@@ -365,30 +404,36 @@ export class AgentChromeTools {
           }
           shown = this.deps.browsers
             .list()
-            .filter((p) => p.account === chosen.name && this.canSee(p, allowed, project))
-            .sort((a, b) => b.lastUsed - a.lastUsed)[0];
+            .filter((p) => p.account === chosen.name && this.canSee(p, allowed, caller) && !this.takenBy(p, caller) && !keptForAnother(factsOf(p), caller, this.sessions))
+            // The agent's own latest tab, before any other of its project's.
+            .sort((a, b) => Number(b.usedBy === callerKey(caller)) - Number(a.usedBy === callerKey(caller)) || b.lastUsed - a.lastUsed)[0];
           if (!shown) throw new Error(`This project has no tab in ${chosen.name}. Open the page the user needs with new_page, then call show_window with its pageId.`);
           shown.lastUsed = Date.now();
         }
         const target = shown;
+        await this.deps.browsers.wake(target, accountOf(target));
         const done = await this.deps.browsers.exclusive(target.account, () => this.deps.browsers.show(target), { foreground: true });
-        target.handoff = true;
+        target.handoff = callerKey(caller);
+        // The user may type in it, which can't always be seen.
+        target.typed = (await docOf(target.page)) ?? 0;
         const tab = (await target.page.title().catch(() => "")) || target.page.url();
-        const name = windowTitle(target.account);
-        const titleBar = done.title && done.title !== name ? ` (its title bar reads "${done.title}")` : "";
+        const window = windowTitle(target.account);
+        const titleBar = done.title && done.title !== window ? ` (its title bar reads "${done.title}")` : "";
         const changes = [done.restored ? "restored from the taskbar" : "", done.maximized ? "maximised" : ""].filter(Boolean).join(" and ");
         const front = done.foreground
           ? `It's in front${changes ? `, ${changes},` : ""} and its taskbar button is flashing.`
           : `Windows didn't let it take the front${changes ? ` (it was ${changes})` : ""}, so its taskbar button is flashing for the user to click.`;
         return text(
-          `On ${pcName()}, the "${name}" window${titleBar} is showing tab ${target.id}, "${tab}". ${front}\n` +
-            `Now ask the user in a popup to do the step themselves on ${pcName()} in the "${name}" window, on the "${tab}" tab, with Done / Not now options. ` +
+          `On ${pcName()}, the "${window}" window${titleBar} is showing tab ${target.id}, "${tab}". ${front}\n` +
+            `Now ask the user in a popup to do the step themselves on ${pcName()} in the "${window}" window, on the "${tab}" tab, with Done / Not now options. ` +
             `Don't click, type or navigate in tab ${target.id} until they say they're done; then take_snapshot to see the page and carry on.`,
         );
       }
     }
 
-    const tracked = this.page(args.pageId, allowed, project);
+    const tracked = this.page(args.pageId, allowed, caller, name);
+    // A sleeping tab loads again, as a new page, so `page` is only read after this.
+    await this.deps.browsers.wake(tracked, accountOf(tracked));
     const { page } = tracked;
     const title = windowTitle(tracked.account);
     const win = this.windowRef(tracked);
@@ -400,10 +445,14 @@ export class AgentChromeTools {
         await this.deps.pacing.ready(page);
         const challenge = await detectChallenge(page).catch(() => null);
         if (challenge) throw new Error(challengeMessage(tracked.id, challenge, title, pcName()));
+        // Before typing, so that a form it submits, which loads another page, doesn't count.
+        const doc = TYPES.has(name) ? ((await docOf(page)) ?? 0) : null;
         try {
           return await fn();
         } finally {
           this.deps.pacing.acted(page);
+          tracked.lastUsed = Date.now();
+          if (doc !== null) tracked.typed = doc;
         }
       });
     if (tracked.dialog && name !== "handle_dialog") {
@@ -424,12 +473,13 @@ export class AgentChromeTools {
             else throw new Error("type must be url, back, forward or reload.");
           }),
         );
+        this.moved(tracked);
         return text(`Tab ${tracked.id} is at ${page.url()}${await this.challengeNote(tracked)}`);
       }
       case "take_snapshot": {
         const snapshot = await page.ariaSnapshot({ mode: "ai", timeout: MAX_TIMEOUT_MS });
         // Reading the page again is how an agent picks up after the user said they're done.
-        tracked.handoff = false;
+        if (tracked.handoff === callerKey(caller) || (caller.session !== null && caller.session === tracked.session)) tracked.handoff = null;
         // Reading takes a person time; the next action on this tab waits for it.
         this.deps.pacing.read(page, snapshot);
         return text(`## Tab ${tracked.id} (${tracked.account}): ${await page.title()}\n${page.url()}\n\n${snapshot}${await this.challengeNote(tracked)}`);
@@ -579,10 +629,82 @@ export class AgentChromeTools {
       }
       case "upload_file":
         await this.element(tracked, args.uid).setInputFiles(String(args.filePath));
+        tracked.typed = (await docOf(page)) ?? 0;
         return text(`Chose ${args.filePath} in ${args.uid}.`);
       default:
         throw new Error(`Agent Chrome has no tool called ${name}.`);
     }
+  }
+
+  /**
+   * Loads `url` in a tab that's already open and free for the caller (tab-policy.ts says which), and
+   * returns the reply; null if there's none, so new_page opens one.
+   */
+  private async reuse(account: Account, url: string, caller: Caller, args: Args): Promise<string | null> {
+    const { browsers } = this.deps;
+    const facts = browsers.list().map(factsOf);
+    for (const { tracked } of freeTabs(facts, account.name, url, caller, this.sessions, this.keepOpen(), Date.now())) {
+      // Checked again, since another call may have taken it while an earlier one was looked at; then
+      // it's the caller's before anything is waited for.
+      if (!freeTabs([factsOf(tracked)], account.name, url, caller, this.sessions, this.keepOpen(), Date.now()).length) continue;
+      const { owner, session, usedBy, lastUsed } = tracked;
+      const from = urlOf(tracked);
+      const wasAsleep = tracked.asleep !== null;
+      const stored = tracked.asleep?.stored ? tracked.asleep : null;
+      Object.assign(tracked, { owner: caller.project, session: caller.session, usedBy: callerKey(caller), lastUsed: Date.now(), listed: false });
+      let failed = "";
+      try {
+        // It has no page yet, so it can open straight at the new one.
+        if (stored) stored.url = url;
+        if (!wasAsleep && (await unsaved(tracked.page))) throw new Error("something unsaved in it");
+        await browsers.wake(tracked, account);
+      } catch {
+        // Not free after all: put it back as it was, and try the next.
+        Object.assign(tracked, { owner, session, usedBy, lastUsed });
+        if (stored) stored.url = from;
+        continue;
+      }
+      await browsers.exclusive(account.name, () =>
+        this.navigate(tracked, async () => {
+          // Waking it has just loaded it.
+          if (wasAsleep && tracked.page.url() === url) return;
+          const opts = { timeout: timeoutOf(args), waitUntil: "domcontentloaded" as const };
+          // Going to the address it's already at does nothing if there's a # in it.
+          const loading = (tracked.page.url() === url ? tracked.page.reload(opts) : tracked.page.goto(url, opts)).catch((error: unknown) => {
+            failed = `\nThe page didn't load: ${conciseError(error)}`;
+          });
+          await untilDialog(tracked, loading);
+        }),
+      );
+      this.moved(tracked, url);
+      // Where another project had been in it is that project's business, "back" included.
+      const handedOver = owner !== caller.project;
+      if (handedOver) await forgetHistory(tracked.page);
+      const note = tracked.dialog ? dialogNote(tracked) : await this.challengeNote(tracked);
+      const where = samePage(from, url) ? "which was already open on this page and has been loaded again" : `which was open and free${handedOver ? "" : ` (it was at ${from})`}`;
+      return `Using tab ${tracked.id} in ${account.name}, ${where}. It's yours now. Pass newTab: true if you need a separate tab.${failed}${note}`;
+    }
+    return null;
+  }
+
+  /** Notes that the tab was sent to another page: nothing typed is left, and its keep-open site may differ. */
+  private moved(tracked: TrackedPage, asked?: string): void {
+    tracked.typed = null;
+    const site = asked ? nextKeep(asked, null, this.keepOpen()) : null;
+    tracked.keep = nextKeep(tracked.page.url(), site ?? tracked.keep, this.keepOpen());
+  }
+
+  private keepOpen(): string[] {
+    return this.deps.accounts.keepOpen?.() ?? DEFAULT_KEEP_OPEN;
+  }
+
+  /**
+   * Whether another session's agent is using the tab. Agents in one session may share theirs, and
+   * between two agents made before sessions were identified there's no telling.
+   */
+  private takenBy(tracked: TrackedPage, caller: Caller): boolean {
+    if (tracked.session === caller.session) return false;
+    return inUseByAnother(factsOf(tracked), caller, this.sessions, Date.now());
   }
 
   /**
@@ -636,19 +758,46 @@ export class AgentChromeTools {
     throw new Error(`Pick an account with use_account, or pass account. This project can use: ${names}.`);
   }
 
-  private page(id: unknown, allowed: Account[], project: string): TrackedPage {
+  /** The tab `id` for `tool`, if the caller may use it now; it's then the last to have used it. */
+  private page(id: unknown, allowed: Account[], caller: Caller, tool: string): TrackedPage {
+    const { project } = caller;
     if (typeof id !== "number" || !Number.isInteger(id)) throw new Error("Pass the pageId of a tab from list_pages or new_page.");
     const tracked = this.deps.browsers.get(id);
-    const visible = tracked && this.canSee(tracked, allowed, project);
+    const visible = tracked && this.canSee(tracked, allowed, caller);
     if (!tracked || !visible) {
-      throw new Error(`Tab ${id} isn't one this project can use. Open your own with new_page, or call list_pages.`);
+      throw new Error(`Tab ${id} isn't one this project can use, or another project has taken it over since. Open the page with new_page, or call list_pages.`);
+    }
+    if (this.takenBy(tracked, caller)) {
+      throw new Error(`Tab ${id} is in use by another session. Open the page you need with new_page, which gives you a tab of your own.`);
+    }
+    const facts = factsOf(tracked);
+    if (keptForAnother(facts, caller, this.sessions)) {
+      if (!ONLY_LOOKS.has(tool)) {
+        throw new Error(`Tab ${id} belongs to another session that's still open, so you can look at it but not use it. Open the page you need with new_page, which gives you a tab of your own.`);
+      }
+      // Still its session's: looking changes nothing.
+      return tracked;
+    }
+    const key = callerKey(caller);
+    if (tracked.usedBy !== null && tracked.usedBy !== key && ACTS.has(tool)) {
+      throw new Error(`Another agent has used tab ${id} since you last did, so it may be on another page. Call take_snapshot to see it, then carry on.`);
+    }
+    if (LOOKS.has(tool) || tracked.usedBy === null) {
+      tracked.usedBy = key;
+      // A tab nobody's session needs any more is now this one's; one the user opened stays theirs.
+      if (tracked.owner !== null && caller.session !== null && abandoned(facts, this.sessions, Date.now())) {
+        tracked.session = caller.session;
+        tracked.listed = false;
+      }
     }
     tracked.lastUsed = Date.now();
     return tracked;
   }
 
-  private canSee(tracked: TrackedPage, allowed: Account[], project: string): boolean {
+  private canSee(tracked: TrackedPage, allowed: Account[], { project, session }: Caller): boolean {
     if (!allowed.some((a) => a.name === tracked.account)) return false;
+    // A renamed project's new agents have its new name, but are in the same session.
+    if (session !== null && tracked.session === session) return true;
     return !this.deps.settings.get().restrictToOwnTabs || tracked.owner === project;
   }
 
@@ -677,10 +826,17 @@ export class AgentChromeTools {
     return `## Agent Chrome accounts for ${project}\n${lines.join("\n")}${notes.length ? `\n\n${notes.join("\n")}` : ""}`;
   }
 
-  private describePages(allowed: Account[], project: string, only?: string): string {
+  private describePages(allowed: Account[], caller: Caller, only?: string): string {
     const all = this.deps.browsers.list().filter((p) => p.account === (only ?? p.account) && allowed.some((a) => a.name === p.account));
-    const visible = all.filter((p) => this.canSee(p, allowed, project));
-    const lines = visible.map((p) => `${p.id} [${p.account}]: ${p.page.url()}${p.dialog ? " (dialog open)" : ""}`);
+    const visible = all.filter((p) => this.canSee(p, allowed, caller));
+    const lines = visible.map((p) => {
+      const marks = [
+        p.dialog ? "dialog open" : "",
+        p.usedBy === callerKey(caller) && caller.agent !== null ? "yours" : this.takenBy(p, caller) ? "in use by another session" : keptForAnother(factsOf(p), caller, this.sessions) ? "another session's" : "",
+        p.asleep ? "asleep, loads when used" : "",
+      ].filter(Boolean);
+      return `${p.id} [${p.account}]: ${urlOf(p)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+    });
     const hidden = all.length - visible.length;
     if (hidden > 0) lines.push(`(${hidden} other tab${hidden === 1 ? "" : "s"} hidden: they weren't opened by this project)`);
     return `## Pages\n${lines.length ? lines.join("\n") : "(none)"}`;
@@ -691,6 +847,20 @@ export class AgentChromeTools {
 function conciseError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return raw.split(/\nCall log:/)[0].split("\n")[0].replace(/^[\w.]+: (Error: )?/, "").trim() || raw;
+}
+
+/** Clears the page's back and forward list. */
+async function forgetHistory(page: Page): Promise<void> {
+  try {
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send("Page.resetNavigationHistory");
+    } finally {
+      await session.detach();
+    }
+  } catch {
+    // The page has closed.
+  }
 }
 
 /** Tells the agent about a dialog its action opened, which it must answer before anything else. */

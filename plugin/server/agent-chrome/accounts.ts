@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_KEEP_OPEN } from "./tab-policy";
 
 /** One login (or one person's set of logins) with its own Chrome profile and window. */
 export interface Account {
@@ -31,6 +32,10 @@ export interface AgentChromeConfig {
    * since that browser's tabs are hidden from the user.
    */
   paseoBrowserProjects: string[];
+  /** Sites that always keep a tab open in each account that uses them (see tab-policy.ts). */
+  keepOpen: string[];
+  /** Folder every PC writes its list of open tabs to, or null. */
+  tabsFolder: string | null;
 }
 
 /**
@@ -43,6 +48,8 @@ export const SCRATCH: Account = Object.freeze({ name: "scratch", color: "#5f6368
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COLOR = /^#[0-9a-f]{6}$/i;
 const HOST_NAME = /^[a-z0-9.-]+$/i;
+/** A host name with an optional path, such as play.google.com/console. */
+const SITE = /^[a-z0-9.-]+(\/[^\s?#]*)?$/i;
 
 /**
  * Agent Chrome's own folder: `%LOCALAPPDATA%\AgentChrome`, which holds the accounts file, this
@@ -137,6 +144,16 @@ export class AccountsStore {
     return projectMatches(project, this.config()?.paseoBrowserProjects ?? []);
   }
 
+  /** Sites that always keep a tab open: the file's "keepOpen" list, or the usual ones. */
+  keepOpen(): string[] {
+    return this.config()?.keepOpen ?? DEFAULT_KEEP_OPEN;
+  }
+
+  /** Folder every PC writes its list of open tabs to, or null to keep it to this PC. */
+  tabsFolder(): string | null {
+    return this.config()?.tabsFolder ?? null;
+  }
+
   private config(): AgentChromeConfig | null {
     if (!existsSync(this.file)) return this.fail(`there's no accounts file (${this.file}), so Agent Chrome is off on this PC`, true);
     let mtimeMs: number;
@@ -177,7 +194,7 @@ export class AccountsStore {
 
 export function parseConfig(raw: unknown): AgentChromeConfig {
   // "maxTabsPerSite" from older files is ignored: there's no tab limit any more.
-  const { host, hosts, accounts, paseoBrowserProjects } = (raw ?? {}) as Record<string, unknown>;
+  const { host, hosts, accounts, paseoBrowserProjects, keepOpen, tabsFolder } = (raw ?? {}) as Record<string, unknown>;
   let list: string[] | null = null;
   if (hosts !== undefined) {
     if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h) => typeof h === "string" && h.trim())) {
@@ -192,10 +209,19 @@ export function parseConfig(raw: unknown): AgentChromeConfig {
   if (paseoBrowserProjects !== undefined && !(Array.isArray(paseoBrowserProjects) && paseoBrowserProjects.every((p) => typeof p === "string"))) {
     throw new Error('"paseoBrowserProjects" must be a list of project names');
   }
+  if (keepOpen !== undefined && !(Array.isArray(keepOpen) && keepOpen.every((s) => typeof s === "string" && SITE.test(s)))) {
+    throw new Error('"keepOpen" must be a list of sites, such as console.example.com or example.com/console');
+  }
+  if (tabsFolder !== undefined && !(typeof tabsFolder === "string" && tabsFolder.trim())) {
+    throw new Error('"tabsFolder" must be a folder path');
+  }
   return {
     hosts: list,
     accounts: parseAccounts(accounts),
     paseoBrowserProjects: (paseoBrowserProjects as string[] | undefined) ?? [],
+    // Host names compare in lower case; paths don't.
+    keepOpen: (keepOpen as string[] | undefined)?.map((site) => site.replace(/^[^/]+/, (h) => h.toLowerCase())) ?? DEFAULT_KEEP_OPEN,
+    tabsFolder: (tabsFolder as string | undefined)?.trim() ?? null,
   };
 }
 

@@ -12,6 +12,10 @@ export const PROJECT_HEADER = "x-paseo-project";
  * for its Paseo session: the account name, URL-encoded. Its tools are then kept to that one account.
  */
 export const ACCOUNT_HEADER = "x-paseo-account";
+/** The Paseo session (workspace) an agent was made in, so tabs can stay open as long as it does. */
+export const SESSION_HEADER = "x-paseo-session";
+/** A random ID given to each agent when it's made, which tells agents sharing tabs apart. */
+export const AGENT_HEADER = "x-paseo-agent";
 /** Agent Chrome's MCP server, next to the chrome tools' /mcp. */
 export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
 /**
@@ -20,8 +24,14 @@ export const AGENT_CHROME_PATH = "/agent-chrome/mcp";
  */
 export const SEPARATE_AGENT_CHROME_HEADER = "x-paseo-agent-chrome";
 
+/** From SESSION_HEADER and AGENT_HEADER; null for agents made before those existed. */
+export interface AgentIdentity {
+  session: string | null;
+  agent: string | null;
+}
+
 /** `account` is the session's one Agent Chrome account, from ACCOUNT_HEADER, or null. */
-type Handle = (message: JsonRpcMessage, project: string | null, account?: string | null) => Promise<JsonRpcMessage | null>;
+type Handle = (message: JsonRpcMessage, project: string | null, account?: string | null, who?: AgentIdentity) => Promise<JsonRpcMessage | null>;
 
 interface EndpointOptions {
   token: string;
@@ -125,12 +135,15 @@ async function serve(request: IncomingMessage, response: ServerResponse, options
     return;
   }
 
-  const header = request.headers[PROJECT_HEADER];
-  const project = typeof header === "string" && header ? decodeURIComponent(header) : null;
-  const accountHeader = request.headers[ACCOUNT_HEADER];
-  const account = typeof accountHeader === "string" && accountHeader ? decodeURIComponent(accountHeader) : null;
+  const header = (name: string) => {
+    const value = request.headers[name];
+    return typeof value === "string" && value ? decodeURIComponent(value) : null;
+  };
+  const project = header(PROJECT_HEADER);
+  const account = header(ACCOUNT_HEADER);
+  const who = { session: header(SESSION_HEADER), agent: header(AGENT_HEADER) };
   const messages = (Array.isArray(body) ? body : [body]) as JsonRpcMessage[];
-  const replies = (await Promise.all(messages.map((message) => handle(message, project, account)))).filter(
+  const replies = (await Promise.all(messages.map((message) => handle(message, project, account, who)))).filter(
     (reply): reply is JsonRpcMessage => reply !== null,
   );
   if (replies.length === 0) {

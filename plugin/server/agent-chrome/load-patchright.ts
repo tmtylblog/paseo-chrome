@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { guardTreeKills } from "../end-process";
 import type { Chromium } from "./browser-types";
 
 /** This plugin's ID in Paseo's config, from paseo-plugin.json. */
@@ -36,6 +37,7 @@ export function loadPatchright(paseoHome: string): Chromium {
   if (!directory) throw new Error(`Agent Chrome can't find this plugin's folder in ${join(paseoHome, "config.json")}.`);
   const anchor = join(directory, "package.json");
   if (!existsSync(anchor)) throw new Error(`Agent Chrome expected the plugin at ${directory}, but there's no package.json there.`);
+  guardTreeKills((message) => console.log(message));
   const load = createRequire(anchor);
   let module: { chromium?: Chromium };
   try {

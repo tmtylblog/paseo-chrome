@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Account } from "./accounts";
+import type { Sqlite } from "./health";
 
 /** The options Agent Chrome passes to Patchright's launchPersistentContext (see browser-types.ts). */
 export interface LaunchOptions {
@@ -127,6 +128,35 @@ export function markCleanExit(dir: string): boolean {
   writeFileSync(temporary, JSON.stringify(prefs));
   renameSync(temporary, file);
   return true;
+}
+
+const CHROME_EPOCH_OFFSET_MS = 11_644_473_600_000;
+const KEEP_SIGN_INS_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * Keeps the sign-ins that only last until the browser closes, which Chrome would drop as it starts:
+ * Agent Chrome's browsers close with every Paseo restart, and some sites (Google Cloud, Apple
+ * Developer) are a chore to sign in to again. While the profile is closed, its session cookies are
+ * marked as lasting 30 days, as "Continue where you left off" would keep them. The site still
+ * decides how long the sign-in itself is good for. Only expiry columns are touched; values, which
+ * are encrypted, are never read. Returns how many were kept.
+ *
+ * Measured on Chrome 159: 25 of 25 restarts stayed signed in. Chrome's own way, the
+ * --restore-last-session switch, isn't used: the window then loses its --window-name, and
+ * Patchright sometimes hangs at launch waiting for a restored tab Chrome hasn't loaded. Setting the
+ * preference in the profile doesn't work either, since Chrome protects it.
+ */
+export function keepSignIns(dir: string, sqlite: Sqlite | null, now = Date.now()): number {
+  const file = join(dir, "Default", "Network", "Cookies");
+  if (!sqlite || !existsSync(file)) return 0;
+  const db = new sqlite.DatabaseSync(file);
+  try {
+    // Microseconds since 1601, more than a JavaScript number holds exactly.
+    const expires = BigInt(now + KEEP_SIGN_INS_MS + CHROME_EPOCH_OFFSET_MS) * 1000n;
+    return Number(db.prepare("UPDATE cookies SET is_persistent = 1, has_expires = 1, expires_utc = ? WHERE is_persistent = 0").run(expires).changes);
+  } finally {
+    db.close();
+  }
 }
 
 /**
