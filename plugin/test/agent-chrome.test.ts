@@ -22,6 +22,9 @@ import { PowerShellWindows, quietWindow, readyWindow, type WindowControl, type W
 import type { JsonRpcMessage } from "../server/chrome-bridge";
 import { ACCOUNT_HEADER, AGENT_CHROME_PATH, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, startMcpEndpoint } from "../server/http-endpoint";
 import { SettingsStore } from "../server/settings";
+import { guardTreeKills } from "../server/end-process";
+
+guardTreeKills();
 
 /** A seeded random source, so plan tests don't flake. */
 function seeded(seed = 42) {
@@ -660,7 +663,7 @@ describe("Agent Chrome tools (headless)", () => {
     const pageId = await open("Project A", "/", "alpha");
     const refused = await call("Project A", "close_page", { pageId });
     assert.equal(refused.isError, true);
-    assert.match(refused.text, /never closed by agents: the user closes them/);
+    assert.match(refused.text, /never closed by agents: they stay open while your session does/);
     assert.match((await call("Project A", "list_pages")).text, new RegExp(`^${pageId} `, "m"));
   });
 

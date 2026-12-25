@@ -1,5 +1,5 @@
 import type { PluginBeforeRequests } from "@getpaseo/plugin/server";
-import { ACCOUNT_HEADER, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER } from "./http-endpoint";
+import { ACCOUNT_HEADER, AGENT_HEADER, type AgentIdentity, PROJECT_HEADER, SEPARATE_AGENT_CHROME_HEADER, SESSION_HEADER } from "./http-endpoint";
 
 type AgentSessionConfig = PluginBeforeRequests["agent.create"]["config"];
 
@@ -154,8 +154,10 @@ function agentChromeGuidance(options: {
 
 Use the \`${AGENT_CHROME_SERVER_NAME}\` MCP tools for all web browsing, page inspection and browser automation. They drive Agent Chrome: a separate Chrome that only agents use, with one window per account. Don't use other browser tools (${OTHER_BROWSERS}), or the user's everyday Chrome, unless the user asks for one. ${paseoBrowser} ${which}
 
-- Call list_accounts, then use_account (or pass account to new_page). Several accounts can be open at once, each in its own window, so you can work as two logins side by side. Each account has one window: every new_page opens a new tab in it, and there's no limit on tabs.
-- Open your own tabs with new_page; each opens straight at its page. Leave your tabs open when you're done: the user closes Agent Chrome tabs themselves (it helps them tell the windows apart), so there's no tool to close one. Reuse a tab you opened with navigate_page rather than opening more than you need.
+- Call list_accounts, then use_account (or pass account to new_page). Several accounts can be open at once, each in its own window, so you can work as two logins side by side. Each account has one window, shared by every session that uses it.
+- Keep tabs few. Move a tab you've finished with to the next page with navigate_page. When you do need another, new_page first looks for a free tab already on that page and only opens one if there's none; its reply says which tab you got. Pass newTab: true only when you need two copies of the same page side by side.
+- Your tabs stay open as long as this Paseo session does, so there's no tool to close one. Idle tabs are put to sleep and load again when you use them, and they're closed after the session is archived. A tab another session is using is refused. If another agent used a tab since you did, take_snapshot before acting in it.
+- Consoles that are a chore to sign in to (Google Cloud, Google Workspace admin, Google Play, Apple Developer) keep one tab per account that every session shares. Don't sign out of them.
 - Read pages with take_snapshot and act on its refs (uid). click, fill, type_text, scroll and press_key move the mouse, pause and type like a person, so they take a moment; they also wait while a page settles and while you'd be reading it. Use fill and type_text's exact option for codes, URLs, emails and numbers.
 - **Handing a page to the user.** Whenever the user has to do something in a page (sign in, enter a 2FA code, solve a CAPTCHA or other bot check, or review something), open that page in Agent Chrome, call show_window with its pageId so it comes to the front of the screen, then ask in a popup naming the PC, the window and the tab that show_window's reply gives, with Done / Not now options. Don't click, type or navigate in that tab until they say they're done; then take_snapshot and carry on. If the user can't see it, it's no use to them, so never hand them a page in any other browser.
 - Sign in only with autofill_login, which has 1Password fill the login. Never type a password. If 1Password doesn't fill it, or a site that should be signed in asks you to sign in, hand the sign-in page to the user as above (account_health shows which sign-ins have lapsed).
@@ -186,6 +188,8 @@ export function withAgentChrome(
     focusNever?: boolean;
     /** Leave Paseo's built-in browser tools alone (the project is on paseoBrowserProjects). */
     allowPaseoBrowser?: boolean;
+    /** The agent's Paseo session and its own ID, sent on every call so its tabs can be told from others'. */
+    who?: AgentIdentity;
     /**
      * The one account (or "scratch") the user picked for this agent's Paseo session; `accounts` is
      * then just that one. Sent as ACCOUNT_HEADER so the tools keep the agent to it on every call.
@@ -230,6 +234,8 @@ export function withAgentChrome(
           Authorization: `Bearer ${options.token}`,
           [PROJECT_HEADER]: encodeURIComponent(options.project),
           ...(options.only ? { [ACCOUNT_HEADER]: encodeURIComponent(options.only) } : {}),
+          ...(options.who?.session ? { [SESSION_HEADER]: encodeURIComponent(options.who.session) } : {}),
+          ...(options.who?.agent ? { [AGENT_HEADER]: encodeURIComponent(options.who.agent) } : {}),
         },
       },
     },

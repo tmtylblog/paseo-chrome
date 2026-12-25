@@ -61,11 +61,11 @@ The first time an agent starts, Chrome asks whether to allow the debugging conne
 
 A second browser for agents only, next to the mode above, which it doesn't change. Nobody browses in it by hand. Each account has its own Chrome profile, window, logins and theme colour, and several can be open side by side, for example one web app signed in as two different people at once.
 
-**One window per account.** An account's browser opens one window, and every page any agent opens on that account after that is a new tab in it, in either focus mode. Agents sharing an account share its browser and window. There's no limit on tabs. If a profile is already open in another Chrome (from its sign-in shortcut, say), Agent Chrome doesn't try to start it, and the agent is told to ask you to close that window.
+**One window per account.** An account's browser opens one window, and every page any agent opens on that account after that is a new tab in it, in either focus mode. Agents sharing an account share its browser and window. There's no limit on tabs, but free ones are reused first (see [Tabs belong to sessions](#tabs-belong-to-sessions)). If a profile is already open in another Chrome (from its sign-in shortcut, say), Agent Chrome doesn't try to start it, and the agent is told to ask you to close that window.
 
 **Popups become tabs.** A page's popup that opens in a window of its own (a `window.open` with a size, which is how sign-in and "open in a small window" popups work) is moved into the account's window as a tab and becomes its showing tab. It keeps its link to the page that opened it, so sign-in popups still report back. Links that open a new tab were already tabs in the same window. The helper extension (see focus "never" below) does the move with Chrome's `chrome.tabs.move`, since DevTools can't move tabs between windows. Nothing is closed: Chrome closes the emptied popup window by itself. A normal window you open yourself (Ctrl+N) is left alone. With focus "never", Chrome's popup window still flashes once as it appears, as before, then goes.
 
-**No "Restore pages?" window.** Agent Chrome closes each account's browser cleanly when Paseo stops or restarts. If a browser is killed instead (Paseo killed from Task Manager, a crash), Chrome would come back with its "Restore pages?" bubble, a separate window of its own. So before starting a browser, Agent Chrome marks the profile's last session as ended cleanly (`profile.exit_type` in its Preferences file). Old tabs are never restored either way.
+**No "Restore pages?" window.** Agent Chrome closes each account's browser cleanly when Paseo stops or restarts. If a browser is killed instead (Paseo killed from Task Manager, a crash), Chrome would come back with its "Restore pages?" bubble, a separate window of its own. So before starting a browser, Agent Chrome marks the profile's last session as ended cleanly (`profile.exit_type` in its Preferences file). Chrome's own restoring of old tabs isn't used: the plugin keeps its own list.
 
 It's the real Google Chrome installed on the PC, started by [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs) (a patched Playwright) with settings measured against an untouched Chrome:
 
@@ -85,6 +85,8 @@ Accounts live in a local file on each Agent Chrome PC, `%LOCALAPPDATA%\AgentChro
 
 - `hosts`: the computer names of the PCs Agent Chrome runs on. On any other PC that has the file, Agent Chrome stays off and says where it runs, so one shared list is also each PC's off switch. Leave it out to run on every PC that has the file. The older single `host` still works. A PC without the file has no Agent Chrome at all.
 - `accounts`: each account's `name`, window `color`, the `projects` that may use it, and optionally the `sites` it should stay signed in to (for `account_health`). Projects are the names Paseo shows in its sidebar; `*` matches anything and case doesn't matter. Names only: no passwords or cookies go in this file.
+- `keepOpen` (optional): sites that always keep a tab open, as host names with an optional path, such as `play.google.com/console`. Leave it out for the usual ones.
+- `tabsFolder` (optional): a folder each PC writes its list of open tabs to.
 - `paseoBrowserProjects` (optional): projects whose new agents keep Paseo's built-in browser tools (see **Paseo's built-in browser is off** below). Leave it out and they're off everywhere Agent Chrome runs.
 
 A project no account lists gets **scratch**: a profile with no logins, shared by all such projects and wiped every time its browser starts. So does every project if the file can't be read, which hands out no account. `scratch` is reserved as an account name.
@@ -103,14 +105,23 @@ Normally Agent Chrome brings the account's window to the front before acting, so
 - Measured on a real display: clicks, typing and scrolling all landed in a covered window and the foreground never moved. With two agents opening five tabs on one account at once and then clicking in each in turn, there was one window, five tabs, every tab was switched to, and the window never flashed or took the foreground. The one exception is starting an account's browser, once per Paseo run. If you haven't used the PC for a while, Windows lets Chrome's first window take the foreground, and the plugin hands it back in about 0.15 seconds. While you're working, Windows doesn't let it.
 - A missing settings file means the default ("front"); one that can't be read is treated as "never".
 
-### Tabs stay open
+### Tabs belong to sessions
 
-Agents never close Agent Chrome tabs; you close them when you're done, which also makes it easy to tell the windows apart.
+A tab stays open as long as the Paseo session that opened it does. Agents don't close tabs; the plugin looks after them.
 
-- There's no tool to close a tab. An agent that tries `close_page` is told to leave the tab open. Agents are told to reuse a tab they opened with `navigate_page` rather than open more.
-- Nothing in the plugin closes a page on its own: switching accounts, idle time and focus "never" leave every tab where it is. Tabs only go when you close them, or when Paseo stops and the browsers close cleanly with it. Popups are moved into the account's window, never closed.
-- No blank tabs. `use_account` only picks the account; its browser starts with the agent's first `new_page` already in it, and Chrome's own startup tab is closed once that page is open. Every tab opens straight at its page, never as a blank tab first. Closing the last tab yourself closes that browser, and the next `new_page` starts it again.
-- A page that opens an alert while it loads is held for `handle_dialog`, as on any other page.
+- **Reuse first.** `new_page` uses a free tab before opening another: the agent's own tab on that page, another free one of its session there, the account's shared tab for a keep-open site, or one left on that site by a session that has ended. It loads the page fresh, and the reply says which tab it used. `newTab: true` always opens another.
+- **One session at a time.** A tab another session is using is refused. While that session is open, others may look at its tab but not use it, however long it's been idle. Agents in one session share its tabs, but have to look (`take_snapshot`) before acting in one another agent has used since.
+- **Keep-open sites.** Consoles that are a chore to sign in to keep one tab per account that never sleeps or closes and that every session shares: Google Cloud, the Google Workspace admin console, the Google Play console, Apple Developer and App Store Connect. `keepOpen` in the accounts file replaces that list. If two sessions need one at once a spare opens, and it goes when its session does.
+- **Sleep.** A tab nobody has used for 30 minutes is put to sleep: it stays in the tab strip, its memory is freed, and it loads again when it's next used. Not the tab that's showing, one that's playing sound, or one with something typed or unsaved in it.
+- **Closing.** A tab is closed about 10 minutes after its session is archived. If it has something unsaved in it, that's put off until a day after it was last used. Agents made before sessions were tracked can't be followed, so their tabs are only closed after a week unused.
+- **Yours are left alone.** Tabs you open yourself, and ones handed to you with `show_window`, are never reused, put to sleep or closed.
+- **Restarts.** The list is saved, so after a Paseo restart each session still has its tabs under the same IDs, and each opens again when it's next used. Keep-open sites open as soon as their account's browser does. Closing an account's window yourself works the same way. Tabs you opened by hand don't come back.
+- **Sign-ins.** Some sites sign you in only until the browser closes. Agent Chrome's browsers close with every Paseo restart, so before a browser starts, those cookies are marked in the closed profile as lasting 30 days (only their expiry; values are never read). A site can still end a sign-in itself, and closing the account's window with its X makes Chrome drop the ones made since that browser last started, before the plugin can keep them. Ones that have been through a restart survive that too.
+- **No blank tabs.** `use_account` only picks the account; its browser starts with the agent's first page, and every tab opens straight at its page. A page that opens an alert while it loads is held for `handle_dialog`.
+
+The waiting times are in `plugin/server/agent-chrome/tab-policy.ts`.
+
+**Several PCs.** Each PC has its own browsers, sign-ins and tabs. With `tabsFolder` in the accounts file set to a folder they all reach, each PC writes its list there as `<PC>.json` about once a minute: title, site and path, project, session, and whether it's in use, idle, asleep or yours. Parameters, sign-in details and long codes are left out of addresses, and tabs you opened yourself are listed by site only.
 
 ### Handing a page to you: show_window
 
@@ -158,7 +169,7 @@ Logins stay in the profile. Google ties its Windows sessions to the device, so p
 - Elements inside frames have refs like `f1e3` in `take_snapshot`, including cross-site frames running in their own process and open shadow roots. `click`, `fill`, `hover`, `upload_file`, `scroll` and `take_screenshot` take them like any other ref. `type_text` and `press_key` go to whatever has focus, frames included, and `type_text` looks through every frame and shadow root for a password field before typing.
 - `evaluate_script` runs in an isolated world by default: it sees the DOM but not the page's variables, and leaves no trace. `mainWorld: true` runs it in the page's own world, where it sees the page's variables but can be noticed. It runs in the frame of the refs passed in `args`, or in the frame named by `frame` (its name attribute, or its number among the page's frames), or else the top page.
 - `click` refuses an element that something else is covering at the spot it would press (an open panel or overlay), names what's on top, and doesn't move the mouse there. The check runs in the isolated world, in the element's own frame and through shadow roots.
-- No tool limits how many tabs an account has open.
+- No tool limits how many tabs an account has open; `new_page` reuses free ones and reminds an agent that has five or more.
 
 ### A browser per session
 
@@ -186,7 +197,7 @@ What's enforced:
   - Agents are told not to hammer sites: one thing at a time, no rapid repeats.
   - Typos are only made in prose, never in emails, URLs, codes, numbers or when an agent asks for `exact`.
 - **Screenshots** show only what's on screen. Full-page screenshots resize the page, which sites can notice, so there aren't any.
-- **Tabs and pages.** **Keep agents in their own tabs** applies: projects sharing an account only see and use the tabs they opened, and popups from them. Agents can only open web pages (`http`, `https`, `data:`, `about:blank`). Agents can't close tabs; you do (see **Tabs stay open**).
+- **Tabs and pages.** **Keep agents in their own tabs** applies: projects sharing an account only see and use the tabs they opened, and popups from them. A free tab can pass to another project (a keep-open site's, or one whose session has ended); its back history is cleared and its old address isn't shown. Agents can only open web pages (`http`, `https`, `data:`, `about:blank`). Agents can't close tabs; the plugin does (see [Tabs belong to sessions](#tabs-belong-to-sessions)).
 - **Windows.** A minimised window is restored before any action. If it won't restore, the action is refused. Actions on one account's window run one at a time. With focus "never", see above.
 - **Console.** Console tools answer with a clear error: Agent Chrome never switches on the console DevTools uses, because that's one of the things sites detect.
 

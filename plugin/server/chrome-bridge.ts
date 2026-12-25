@@ -1,6 +1,7 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
+import { endServer } from "./end-process";
 
 export type JsonRpcId = string | number;
 
@@ -39,6 +40,8 @@ const REQUEST_TIMEOUT_MS = 5 * 60_000;
  */
 export class ChromeBridge {
   private child: ChildProcess | null = null;
+  /** When it was started (ms). */
+  private childStarted = 0;
   private session: Promise<Session> | null = null;
   private chromeConnection: Promise<void> | null = null;
   private nextId = 1;
@@ -98,20 +101,17 @@ export class ChromeBridge {
     return { ...response, id };
   }
 
+  /**
+   * The server leaves when its input closes, which also happens if this plugin is stopped before
+   * endServer is done.
+   */
   stop(): void {
     const child = this.child;
     this.child = null;
     this.session = null;
     this.chromeConnection = null;
     this.failPending("Chrome MCP server stopped");
-    if (child?.pid && child.exitCode === null) {
-      // npx runs the server as a grandchild, so the whole tree has to go.
-      if (process.platform === "win32") {
-        spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-      } else {
-        child.kill();
-      }
-    }
+    if (child) void endServer(child, this.childStarted, "chrome-devtools-mcp", this.options.log);
   }
 
   private async request(method: string, params?: Record<string, unknown>): Promise<JsonRpcMessage> {
@@ -148,6 +148,7 @@ export class ChromeBridge {
       env: { ...process.env, CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY: "1" },
     });
     this.child = child;
+    this.childStarted = Date.now();
     // A write to a server that has just exited fails with EPIPE; the exit handler deals with it.
     child.stdin!.on("error", (error) => this.options.log(`Chrome MCP server input closed: ${error.message}`));
 

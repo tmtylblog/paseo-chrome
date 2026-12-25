@@ -115,6 +115,7 @@ export interface Worker {
 
 export interface Browser {
   newBrowserCDPSession(): Promise<CDPSession>;
+  isConnected(): boolean;
 }
 
 export interface BrowserContext {
