@@ -440,6 +440,15 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
     assert.match(shared_.text, /it was at http:\/\/localhost/);
     const old = run.browsers.get(shared_.id)!;
     assert.deepEqual([old.owner, old.session, old.keep], ["Q", "s3", "localhost"]);
+    // Running a script in a free shared tab makes the agent its user, so it isn't locked out itself.
+    idle(HOLD_MS, shared_.id);
+    const reader: AgentIdentity = { session: "s9", agent: "a9" };
+    const read = () => call(reader, "evaluate_script", { pageId: shared_.id, function: "() => document.title" }, "Q");
+    assert.equal((await read()).isError, false);
+    const again = await read();
+    assert.equal(again.isError, false, again.text);
+    assert.match((await call(two, "take_snapshot", { pageId: shared_.id }, "Q")).text, /in use by another session/, "and nobody else takes it meanwhile");
+    idle(HOLD_MS, shared_.id);
     if (shared_.id === console_.id) assert.match((await call(one, "take_snapshot", { pageId: console_.id })).text, /another project has taken it over/);
   });
 
