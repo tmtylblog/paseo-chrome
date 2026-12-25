@@ -305,8 +305,6 @@ const ACTS = new Set(["click", "click_at", "drag", "scroll_at", "hover", "fill",
 const TYPES = new Set(["fill", "type_text", "autofill_login", "upload_file", "drag"]);
 /** Tools that leave the page as it is, so they're fine on a tab kept for another session. */
 const ONLY_LOOKS = new Set(["take_snapshot", "take_screenshot", "wait_for"]);
-/** Tools an agent sees the page with. */
-const LOOKS = new Set(["take_snapshot", "take_screenshot", "navigate_page"]);
 /** With this many tabs, new_page reminds the agent to reuse them. */
 const MANY_TABS = 5;
 
@@ -782,14 +780,14 @@ export class AgentChromeTools {
     if (tracked.usedBy !== null && tracked.usedBy !== key && ACTS.has(tool)) {
       throw new Error(`Another agent has used tab ${id} since you last did, so it may be on another page. Call take_snapshot to see it, then carry on.`);
     }
-    if (LOOKS.has(tool) || tracked.usedBy === null) {
-      tracked.usedBy = key;
-      // A tab nobody's session needs any more is now this one's; one the user opened stays theirs.
-      if (tracked.owner !== null && caller.session !== null && abandoned(facts, this.sessions, Date.now())) {
-        tracked.session = caller.session;
-        tracked.listed = false;
-      }
+    // A tab nobody's session needs any more is now this one's; one the user opened stays theirs.
+    if (tracked.owner !== null && caller.session !== null && abandoned(facts, this.sessions, Date.now())) {
+      tracked.session = caller.session;
+      tracked.listed = false;
     }
+    // Always together: a tab that says when it was last used but not by whom looks, to the agent
+    // using it, like somebody else's.
+    tracked.usedBy = key;
     tracked.lastUsed = Date.now();
     return tracked;
   }

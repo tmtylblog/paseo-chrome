@@ -391,6 +391,12 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
     for (let waited = 0; waited < 15_000 && run.browsers.isOpen("alpha"); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(run.browsers.isOpen("alpha"), false, "the browser goes with its window: " + run.logs.slice(-5).join("; "));
   }
+  /** Types into a field of the page the way a person does, with real key presses. */
+  async function typeByHand(id: number, field: string, text: string) {
+    const page = run.browsers.get(id)!.page as unknown as { locator(s: string): { first(): { click(): Promise<void> } }; keyboard: { type(text: string): Promise<void> } };
+    await page.locator(field).first().click();
+    await page.keyboard.type(text);
+  }
   const consoleUrl = (path: string) => siteUrl.replace("127.0.0.1", "localhost") + path;
   let first: number;
   let theirs: number;
@@ -434,12 +440,21 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
     assert.match(shared_.text, /it was at http:\/\/localhost/);
     const old = run.browsers.get(shared_.id)!;
     assert.deepEqual([old.owner, old.session, old.keep], ["Q", "s3", "localhost"]);
+    // Running a script in a free shared tab makes the agent its user, so it isn't locked out itself.
+    idle(HOLD_MS, shared_.id);
+    const reader: AgentIdentity = { session: "s9", agent: "a9" };
+    const read = () => call(reader, "evaluate_script", { pageId: shared_.id, function: "() => document.title" }, "Q");
+    assert.equal((await read()).isError, false);
+    const again = await read();
+    assert.equal(again.isError, false, again.text);
+    assert.match((await call(two, "take_snapshot", { pageId: shared_.id }, "Q")).text, /in use by another session/, "and nobody else takes it meanwhile");
+    idle(HOLD_MS, shared_.id);
     if (shared_.id === console_.id) assert.match((await call(one, "take_snapshot", { pageId: console_.id })).text, /another project has taken it over/);
   });
 
   it("doesn't reuse a tab with something unsaved in it", async () => {
     const form = await open(one, siteUrl + "/form");
-    await run.browsers.get(form.id)!.page.evaluate("document.querySelector('input').value = 'draft'", undefined, undefined, false);
+    await typeByHand(form.id, "input", "draft");
     assert.notEqual((await open(one, siteUrl + "/form")).id, form.id);
     assert.equal(await run.browsers.get(form.id)!.page.evaluate("document.querySelector('input').value"), "draft", "still there");
     const typed = await open(one, siteUrl + "/typed");
@@ -526,18 +541,41 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
     assert.match(run.browsers.get(taken.id)!.page.url(), /\/projQ$/);
   });
 
-  it("sees unsaved input in shadow DOM, in fields a framework keeps in step, and in lists with no default", async () => {
-    const page = run.browsers.get((await open(one, siteUrl + "/fields", { newTab: true })).id)!.page;
-    const set = (script: string) => page.evaluate(script, undefined, undefined, false);
+  it("sees what a person entered in shadow DOM, in fields a framework keeps in step, and in lists and boxes", async () => {
+    const { id } = await open(one, siteUrl + "/fields", { newTab: true });
+    const page = run.browsers.get(id)!.page;
+    const set = (script: string) => page.evaluate(script + "; null", undefined, undefined, false);
+    const body = (html: string) => set(`document.body.innerHTML = ${JSON.stringify(html)}`);
+    await set("const h = document.createElement('div'); document.body.append(h); h.attachShadow({mode:'open'}).innerHTML = '<input class=inner>'");
     assert.equal(await unsaved(page), false);
-    await set("document.body.attachShadow; const h = document.createElement('div'); document.body.append(h); h.attachShadow({mode:'open'}).innerHTML = '<input>'; window.inner = h.shadowRoot.firstChild; null");
+    await typeByHand(id, ".inner", "x");
+    assert.equal(await unsaved(page), true, "shadow DOM, still in the field");
+    await body("<input id=a><button id=b>b</button>");
+    await typeByHand(id, "#a", "typed");
+    // What React does: the field's default follows its value, so the two never differ.
+    await set("document.querySelector('#a').defaultValue = document.querySelector('#a').value; document.querySelector('#b').focus()");
+    assert.equal(await unsaved(page), true, "left the field, and a framework keeps it in step");
+    await set("document.querySelector('#a').value = document.querySelector('#a').defaultValue = ''");
+    assert.equal(await unsaved(page), false, "sent, and the page has cleared it");
+    await body("<select id=s><option>a<option>b</select><input id=c type=checkbox>");
+    await typeByHand(id, "#c", "");
+    assert.equal(await unsaved(page), true, "a box they ticked");
+  });
+
+  it("isn't put off by fields a page fills in by itself, so a console still gets shared", async () => {
+    const filled = await open(one, consoleUrl("/filled"));
+    const page = run.browsers.get(filled.id)!.page;
+    await page.evaluate(
+      `document.body.insertAdjacentHTML('beforeend', '<input id=q><textarea id=t></textarea><input type=radio name=theme id=r1><input type=radio name=theme id=r2><input type=checkbox id=k><select id=z><option>a<option>b</select><div contenteditable hidden>x</div>');
+       q.value = 'remembered filter'; t.value = 'x'; r2.checked = true; k.checked = true; k.value = 'other'; z.selectedIndex = 1; null`,
+      undefined,
+      undefined,
+      false,
+    );
     assert.equal(await unsaved(page), false);
-    await set("window.inner.value = 'x'; null");
-    assert.equal(await unsaved(page), true, "shadow DOM");
-    await set("window.inner.value = ''; document.body.insertAdjacentHTML('beforeend', '<select id=s><option>a<option>b</select>'); null");
-    assert.equal(await unsaved(page), false, "first option is the default");
-    await set("document.querySelector('#s').selectedIndex = 1; null");
-    assert.equal(await unsaved(page), true, "a select");
+    idle(HOLD_MS);
+    const shared_ = await open({ session: "s8", agent: "a8" }, consoleUrl("/after-filled"), {}, "Q");
+    assert.equal(shared_.reused, true, shared_.text);
   });
 
   it("remembers typing when a page only changes its address, and forgets it when another page loads", async () => {
@@ -547,7 +585,6 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
     const tracked = run.browsers.get(form.id)!;
     await tracked.page.evaluate("history.pushState(null, '', '?step=2'); const i = document.querySelector('input'); i.defaultValue = i.value; null", undefined, undefined, false);
     await run.browsers.refresh("alpha");
-    assert.equal(await unsaved(tracked.page), false, "the page itself doesn't show it");
     assert.equal(factsOf(tracked).typed, true);
     await tracked.page.goto(siteUrl + "/steps-done");
     await run.browsers.refresh("alpha");
@@ -649,7 +686,7 @@ describe("Agent Chrome tabs across sessions, sleep and a restart (headless)", ()
   it("doesn't close an archived session's tab the user has typed in", async () => {
     const who = { session: "s6", agent: "a6" };
     const form = await open(who, siteUrl + "/user-form", { newTab: true });
-    await run.browsers.get(form.id)!.page.evaluate("document.querySelector('input').value = 'typed by hand'", undefined, undefined, false);
+    await typeByHand(form.id, "input", "typed by hand");
     run.sessions.archived("s6");
     clock += CLOSE_AFTER_MS;
     idle(0);

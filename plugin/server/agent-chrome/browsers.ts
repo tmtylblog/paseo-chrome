@@ -982,32 +982,40 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Whether the page seems to hold something unsaved: a field changed from what the page set, text in
- * a rich-text editor, or a page too busy to say. What agents type is tracked apart (typed), since
- * some sites make a field look unchanged.
+ * Whether the page seems to hold something a person entered and hasn't sent: a field they changed or
+ * are in the middle of, a chosen file, text in a rich-text editor, or a page too busy to say.
+ *
+ * Pages change their own fields all the time (Apple's theme switch, remembered filters), which must
+ * not count, or their tabs would never be shared or sleep. Chrome keeps track of which fields a
+ * person changed, for the :user-valid and :user-invalid styles, whatever scripts do to them; it's
+ * set once they leave the field, so a field still in focus counts too. There's no such mark for
+ * rich-text editors, so any text in a visible one counts.
  */
 export async function unsaved(page: Page): Promise<boolean> {
   const probe = `(() => {
-    const fields = [];
     const roots = [document];
     while (roots.length) {
-      for (const el of roots.pop().querySelectorAll("*")) {
+      const root = roots.pop();
+      for (const el of root.querySelectorAll("*")) {
         if (el.shadowRoot) roots.push(el.shadowRoot);
-        if (el.matches("input, textarea, select, [contenteditable]")) fields.push(el);
+        if (!el.matches("input, textarea, select, [contenteditable]")) continue;
+        if (el.tagName === "INPUT" && ["hidden", "button", "submit", "reset", "image"].includes(el.type)) continue;
+        if (el.tagName === "INPUT" && el.type === "file") {
+          if (el.files.length > 0) return true;
+          continue;
+        }
+        const theirs = el.matches(":user-valid, :user-invalid");
+        if (el.tagName === "SELECT") {
+          if (theirs) return true;
+        } else if (el.tagName === "INPUT" && ["checkbox", "radio"].includes(el.type)) {
+          if (theirs && el.checked !== el.defaultChecked) return true;
+        } else if ("defaultValue" in el) {
+          if (theirs && (el.value !== "" || el.value !== el.defaultValue)) return true;
+          if (root.activeElement === el && el.value !== "" && !["range", "color"].includes(el.type)) return true;
+        } else if (el.isContentEditable && el.getClientRects().length > 0 && el.textContent.trim() !== "") return true;
       }
     }
-    return fields.some((el) => {
-    if (el.tagName === "SELECT") {
-      const options = [...el.options];
-      if (options.some((o) => o.defaultSelected)) return options.some((o) => o.selected !== o.defaultSelected);
-      return el.multiple ? options.some((o) => o.selected) : el.selectedIndex > 0;
-    }
-    if (el.tagName === "INPUT" && ["hidden", "button", "submit", "reset", "image"].includes(el.type)) return false;
-    if (el.tagName === "INPUT" && ["checkbox", "radio"].includes(el.type)) return el.checked !== el.defaultChecked;
-    if (el.tagName === "INPUT" && el.type === "file") return el.files.length > 0;
-    if ("defaultValue" in el) return el.value !== el.defaultValue;
-    return el.isContentEditable && el.textContent.trim() !== "";
-    });
+    return false;
   })()`;
   const found = await Promise.all(page.frames().map((frame) => within(frame.evaluate(probe), 3000).catch(() => frame.parentFrame() === null)));
   return found.some(Boolean);
