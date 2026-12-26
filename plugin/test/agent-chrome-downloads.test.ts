@@ -73,6 +73,19 @@ describe("downloads: files", () => {
     assert.deepEqual(files(inbox), []);
   });
 
+  it("are only reported once they're where they'll stay, however slow the shared folder is", async () => {
+    const shared = join(home, "slow-share");
+    const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-slow") });
+    const move = downloads.moveWaiting.bind(downloads);
+    downloads.moveWaiting = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await move();
+    };
+    downloads.take(fake("big.zip", "z"), "alpha", "a1");
+    assert.match(await downloads.note("a1", 150), /Still downloading: big\.zip/);
+    assert.equal(await downloads.note("a1"), `\n\nDownloaded: ${join(shared, "big.zip")}`);
+  });
+
   it("wait on this PC while the shared folder can't be reached, and move there later", async () => {
     const blocker = join(home, "blocker");
     writeFileSync(blocker, "a file where the folder's parent should be");
