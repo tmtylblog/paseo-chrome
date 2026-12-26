@@ -38,6 +38,8 @@ Other protections:
 - Chrome asks you to approve the debugging connection each time the Paseo daemon starts.
 - The Chrome DevTools MCP version is pinned. Its Google usage statistics are switched off, and so is sending traced URLs to Google's Chrome UX Report (CrUX).
 
+- Google's ad screens (Google Ads, Ad Manager, AdSense, AdMob, Campaign Manager 360, Display & Video 360, Search Ads 360, Authorized Buyers) are refused, here and in Agent Chrome, because Google's platform policies ban AI agents there from January 2027. An agent can't open one, and no tool works in a tab that's on one, whoever opened it. If a redirect, a click or a script leads there, the agent gets the refusal instead of the page, and a tab it opened itself is emptied. Your own use of these pages isn't affected. The list is in `plugin/server/ad-screens.ts`.
+
 What isn't enforced:
 
 - The instructions telling agents not to post, message, buy, delete or change account settings without being asked. They're guidance in the agent's system prompt.
