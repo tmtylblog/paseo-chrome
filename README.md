@@ -38,7 +38,7 @@ Other protections:
 - Chrome asks you to approve the debugging connection each time the Paseo daemon starts.
 - The Chrome DevTools MCP version is pinned. Its Google usage statistics are switched off, and so is sending traced URLs to Google's Chrome UX Report (CrUX).
 
-- Google's ad screens (Google Ads, Ad Manager, AdSense, AdMob, Campaign Manager 360, Display & Video 360, Search Ads 360, Authorized Buyers) are refused, here and in Agent Chrome, because Google's platform policies ban AI agents there from January 2027. An agent can't open one, and no tool works in a tab that's on one, whoever opened it. If a redirect, a click or a script leads there, the agent gets the refusal instead of the page, and a tab it opened itself is emptied. Your own use of these pages isn't affected. The list is in `plugin/server/ad-screens.ts`.
+- Google's ad screens (Google Ads, Ad Manager, AdSense, AdMob, Campaign Manager 360, Display & Video 360, Search Ads 360, Authorized Buyers) are refused, here and in Agent Chrome, because Google's platform policies ban AI agents there from January 2027. An agent can't open one, and no tool works in a tab that's on one, whoever opened it. If a redirect, a click or a script leads there, the agent gets the refusal instead of the page, and a tab it opened itself is emptied. Your own use of these pages isn't affected. The list is in `plugin/server/ad-screens.ts`. Browsers the plugin does not control (Claude in Chrome, Claude's own, Paseo's, Playwright's) need the hook in `hooks/`: `node hooks/install.mjs` adds it to every Claude settings file on the PC, `--check` only says what it would change and `--undo` takes it out. It refuses going to such a page, but can't see a click on a link that leads there.
 
 What isn't enforced:
 
