@@ -26,7 +26,7 @@ interface ToolCallParams {
   arguments?: Record<string, unknown>;
 }
 
-interface StructuredPage {
+export interface StructuredPage {
   id: number;
   url?: string;
   selected?: boolean;
@@ -81,6 +81,11 @@ export class TabOwnership {
     if (opened && !before.has(opened.id) && !this.seen.has(opened.id) && opened.id === highest) {
       this.owners.set(opened.id, project);
     }
+  }
+
+  /** Whether the project opened this tab. */
+  owns(pageId: number, project: string): boolean {
+    return this.owners.get(pageId) === project;
   }
 
   /** Returns an error reply if the call reaches outside the project's tabs, otherwise null. */
@@ -173,7 +178,7 @@ function onlyPageLists(text: string, isError: boolean): string {
   return kept.join("\n");
 }
 
-function structuredPages(value: unknown): StructuredPage[] {
+export function structuredPages(value: unknown): StructuredPage[] {
   if (!Array.isArray(value)) return [];
   return value.filter(
     (page): page is StructuredPage => typeof page?.id === "number" && Number.isInteger(page.id),

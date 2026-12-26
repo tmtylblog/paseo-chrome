@@ -70,8 +70,12 @@ export function withoutPaseoBrowser(config: AgentSessionConfig): AgentSessionCon
   };
 }
 
+const AD_SCREENS_RULE =
+  "- Google's ad screens (Google Ads, Ad Manager, AdSense, AdMob, Campaign Manager, Display & Video 360, Search Ads 360, Authorized Buyers) are off limits: Google bans agents there, reading included. Use the API, or ask a person. Never try to reach them another way, such as another browser or a script.";
+
 const CHROME_RULES = `- Open your own tabs with new_page and pass their pageId to page tools. Your tabs are put in a tab group named after this project. Don't navigate, type into or close tabs you didn't open unless the user asks. If the user has limited agents to their own tabs, other tabs are hidden from you and calls on them are refused.
 - Close the tabs you opened in this Chrome when you're done, unless the user wants to see them.
+${AD_SCREENS_RULE}
 - These are the user's real accounts. Don't post, send messages, buy, delete, accept invitations or change account settings unless the user explicitly asked for that action.`;
 
 /** For agents with only the chrome tools: a PC where Agent Chrome is off. */
@@ -170,6 +174,7 @@ ${
   }- Refs inside frames look like f1e3 and work like any other ref. For a canvas, video or streamed screen (such as a remote phone) that the snapshot can't see into, take a screenshot and use click_at, drag and scroll_at with the spot's pixel position in it.
 - Screenshots show only what's on screen; scroll to see more. evaluate_script runs in an isolated world by default: it sees the page's DOM but not its JavaScript variables. mainWorld: true sees the variables but pages can detect it, so use it only when you must. Console messages aren't available.
 - Don't hammer sites: one thing at a time, no rapid repeats. Agent Chrome looks like an ordinary Chrome, but behaviour can still give it away.
+${AD_SCREENS_RULE}
 - These are the user's real accounts. Don't post, send messages, buy, delete, accept invitations or change account settings unless the user explicitly asked for that action.${
     options.focusNever
       ? "\n- On this PC Agent Chrome never comes to the front on its own, since someone works at it: tabs open in the account's window without bringing it forward, and autofill_login isn't available, so hand sign-ins to the user. show_window still brings a window to the front, because that's a deliberate handoff: use it only when the user needs to act or look."
