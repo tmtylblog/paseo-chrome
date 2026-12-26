@@ -94,8 +94,9 @@ export class Downloads {
     const temporary = await download.path();
     await mkdir(this.inbox, { recursive: true });
     entry.path = await place(temporary, this.inbox, entry.name);
-    entry.state = "waiting";
+    // Still "saving" until that's settled: a path the file is about to leave is no use to the agent.
     await this.moveWaiting();
+    if (entry.path.startsWith(this.inbox)) entry.state = "waiting";
   }
 
   /** Moves files from the inbox to the folder; whatever can't be moved now stays for the next try. */
