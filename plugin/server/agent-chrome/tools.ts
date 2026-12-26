@@ -8,6 +8,7 @@ import type { Account, AccountsStore } from "./accounts";
 import { type AccountBrowsers, docOf, factsOf, type TrackedPage, unsaved, urlOf } from "./browsers";
 import { challengeMessage, detectChallenge } from "./challenge";
 import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport } from "./health";
+import type { Downloads } from "./downloads";
 import type { HumanInput, WindowRef } from "./input";
 import { pcName, windowTitle } from "./launch";
 import type { Pacing } from "./pacing";
@@ -293,6 +294,8 @@ export interface ToolDeps {
   pc?: PcSettings;
   /** Which Paseo sessions are open and working. */
   sessions?: Sessions;
+  /** Keeps downloaded files and says where they are. */
+  downloads?: Downloads;
 }
 
 /** Agents don't close tabs: tab-keeper.ts does, once the session they belong to has ended. */
@@ -335,6 +338,8 @@ export class AgentChromeTools {
     const args = params.arguments ?? {};
     try {
       const content = await this.run(name, args, caller, account);
+      const downloaded = await this.deps.downloads?.note(callerKey(caller));
+      if (downloaded) content.push({ type: "text", text: downloaded.trim() });
       return { jsonrpc: "2.0", id: message.id, result: { content } };
     } catch (error) {
       return toolError(message, conciseError(error));
@@ -464,7 +469,7 @@ export class AgentChromeTools {
         if (tracked.handoff) throw new Error(handoffMessage(tracked.id));
         await withWindow(() =>
           this.navigate(tracked, async () => {
-            if (type === "url") await page.goto(checkUrl(args.url), opts);
+            if (type === "url") await page.goto(checkUrl(args.url), opts).catch(unlessDownload);
             else if (type === "back") await page.goBack(opts);
             else if (type === "forward") await page.goForward(opts);
             else if (type === "reload") await page.reload(opts);
@@ -668,7 +673,7 @@ export class AgentChromeTools {
           if (wasAsleep && tracked.page.url() === url) return;
           const opts = { timeout: timeoutOf(args), waitUntil: "domcontentloaded" as const };
           // Going to the address it's already at does nothing if there's a # in it.
-          const loading = (tracked.page.url() === url ? tracked.page.reload(opts) : tracked.page.goto(url, opts)).catch((error: unknown) => {
+          const loading = (tracked.page.url() === url ? tracked.page.reload(opts) : tracked.page.goto(url, opts)).catch(unlessDownload).catch((error: unknown) => {
             failed = `\nThe page didn't load: ${conciseError(error)}`;
           });
           await untilDialog(tracked, loading);
@@ -845,6 +850,11 @@ export class AgentChromeTools {
 function conciseError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return raw.split(/\nCall log:/)[0].split("\n")[0].replace(/^[\w.]+: (Error: )?/, "").trim() || raw;
+}
+
+/** An address that turns out to be a file downloads it and leaves the page where it was. */
+function unlessDownload(error: unknown): void {
+  if (!/Download is starting/i.test(String(error))) throw error;
 }
 
 /** Clears the page's back and forward list. */

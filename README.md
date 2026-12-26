@@ -87,6 +87,7 @@ Accounts live in a local file on each Agent Chrome PC, `%LOCALAPPDATA%\AgentChro
 - `accounts`: each account's `name`, window `color`, the `projects` that may use it, and optionally the `sites` it should stay signed in to (for `account_health`). Projects are the names Paseo shows in its sidebar; `*` matches anything and case doesn't matter. Names only: no passwords or cookies go in this file.
 - `keepOpen` (optional): sites that always keep a tab open, as host names with an optional path, such as `play.google.com/console`. Leave it out for the usual ones.
 - `tabsFolder` (optional): a folder each PC writes its list of open tabs to.
+- `downloadsFolder` (optional): the folder every PC saves downloads in.
 - `paseoBrowserProjects` (optional): projects whose new agents keep Paseo's built-in browser tools (see **Paseo's built-in browser is off** below). Leave it out and they're off everywhere Agent Chrome runs.
 
 A project no account lists gets **scratch**: a profile with no logins, shared by all such projects and wiped every time its browser starts. So does every project if the file can't be read, which hands out no account. `scratch` is reserved as an account name.
@@ -122,6 +123,16 @@ A tab stays open as long as the Paseo session that opened it does. Agents don't 
 The waiting times are in `plugin/server/agent-chrome/tab-policy.ts`.
 
 **Several PCs.** Each PC has its own browsers, sign-ins and tabs. With `tabsFolder` in the accounts file set to a folder they all reach, each PC writes its list there as `<PC>.json` about once a minute: title, site and path, project, session, and whether it's in use, idle, asleep or yours. Parameters, sign-in details and long codes are left out of addresses, and tabs you opened yourself are listed by site only.
+
+### Downloads
+
+Everything downloaded in Agent Chrome, by an agent or by you, is saved under its own name in one folder: `downloadsFolder` in the accounts file, which can be a folder all your PCs reach, or `Downloads\Paseo Browser Downloads` on the PC if that isn't set. (Patchright would otherwise keep downloads under random names in a temporary folder and delete them when the browser closes.)
+
+- Nothing is overwritten: a second `invoice.pdf` becomes `invoice (1).pdf`, also when two PCs save one at the same moment. A file only appears once it's complete.
+- If the folder can't be reached, the file waits in `%LOCALAPPDATA%\AgentChrome\Downloads` and is moved within a minute of the folder being back.
+- The agent whose tab it came from gets the file's path in its next reply. An address that turns out to be a file downloads it.
+- A download still running when Paseo stops or the browser is closed is lost.
+- Every account and project shares the folder, so anyone who can open it can see all of them. Files come from websites: treat them as untrusted.
 
 ### Handing a page to you: show_window
 

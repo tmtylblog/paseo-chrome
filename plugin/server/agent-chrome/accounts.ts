@@ -36,6 +36,8 @@ export interface AgentChromeConfig {
   keepOpen: string[];
   /** Folder every PC writes its list of open tabs to, or null. */
   tabsFolder: string | null;
+  /** Folder every PC saves Agent Chrome's downloads in, or null for the user's own downloads. */
+  downloadsFolder: string | null;
 }
 
 /**
@@ -154,6 +156,11 @@ export class AccountsStore {
     return this.config()?.tabsFolder ?? null;
   }
 
+  /** Folder every PC saves downloads in, or null for this PC's own. */
+  downloadsFolder(): string | null {
+    return this.config()?.downloadsFolder ?? null;
+  }
+
   private config(): AgentChromeConfig | null {
     if (!existsSync(this.file)) return this.fail(`there's no accounts file (${this.file}), so Agent Chrome is off on this PC`, true);
     let mtimeMs: number;
@@ -194,7 +201,7 @@ export class AccountsStore {
 
 export function parseConfig(raw: unknown): AgentChromeConfig {
   // "maxTabsPerSite" from older files is ignored: there's no tab limit any more.
-  const { host, hosts, accounts, paseoBrowserProjects, keepOpen, tabsFolder } = (raw ?? {}) as Record<string, unknown>;
+  const { host, hosts, accounts, paseoBrowserProjects, keepOpen, tabsFolder, downloadsFolder } = (raw ?? {}) as Record<string, unknown>;
   let list: string[] | null = null;
   if (hosts !== undefined) {
     if (!Array.isArray(hosts) || !hosts.length || !hosts.every((h) => typeof h === "string" && h.trim())) {
@@ -215,6 +222,9 @@ export function parseConfig(raw: unknown): AgentChromeConfig {
   if (tabsFolder !== undefined && !(typeof tabsFolder === "string" && tabsFolder.trim())) {
     throw new Error('"tabsFolder" must be a folder path');
   }
+  if (downloadsFolder !== undefined && !(typeof downloadsFolder === "string" && downloadsFolder.trim())) {
+    throw new Error('"downloadsFolder" must be a folder path');
+  }
   return {
     hosts: list,
     accounts: parseAccounts(accounts),
@@ -222,6 +232,7 @@ export function parseConfig(raw: unknown): AgentChromeConfig {
     // Host names compare in lower case; paths don't.
     keepOpen: (keepOpen as string[] | undefined)?.map((site) => site.replace(/^[^/]+/, (h) => h.toLowerCase())) ?? DEFAULT_KEEP_OPEN,
     tabsFolder: (tabsFolder as string | undefined)?.trim() ?? null,
+    downloadsFolder: (downloadsFolder as string | undefined)?.trim() ?? null,
   };
 }
 

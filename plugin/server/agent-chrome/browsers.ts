@@ -6,6 +6,7 @@ import { loadSqlite } from "./health";
 import { keepSignIns, launchOptions, markCleanExit, seedProfile, windowTitle } from "./launch";
 import { TabHelper, targetIdOf, writeTabHelper } from "./tab-helper";
 import { type Caller, callerKey, nextKeep, type TabFacts } from "./tab-policy";
+import type { Downloads } from "./downloads";
 import type { TabRecord, TabStore } from "./tab-store";
 import type { Foreground, Presented, WindowControl } from "./windows";
 
@@ -80,6 +81,10 @@ const LATE_SETTLE_MS = 1500;
  */
 const CLOSE_WAIT_MS = 1500;
 
+/** A download with no tab of its own belongs to an agent that did something this recently. */
+const DOWNLOAD_MS = 30_000;
+/** A tab that downloads something this soon after it appeared was opened for that. */
+const NEW_TAB_MS = 5_000;
 /** How long the tab helper may take to answer. */
 const HELPER_WAIT_MS = 5_000;
 /** A new tab that hasn't appeared this long after every other tab went isn't going to. */
@@ -214,10 +219,27 @@ export class AccountBrowsers {
     private readonly windows: WindowControl | null = null,
     private readonly quiet: () => boolean = () => false,
     private readonly remember: Remembering | null = null,
+    private readonly downloads: Downloads | null = null,
   ) {
     if (!remember) return;
     this.nextId = remember.store.highestId() + 1;
     for (const [account, records] of remember.store.all()) this.bringBack(account, records);
+  }
+
+  /**
+   * The agent a download is for: the one using its tab. A tab opened just for a download may have
+   * come and gone unnoticed, so then it's the agent that last did something in the account.
+   */
+  private downloader(account: string, page: Page): string | null {
+    const tracked = this.byPage.get(page);
+    if (tracked?.usedBy) return tracked.usedBy;
+    // One the user opened, unless it has only just appeared: links that open a tab for a download
+    // don't say which page they were on.
+    if (tracked && Date.now() - tracked.lastUsed > NEW_TAB_MS) return null;
+    const latest = this.list()
+      .filter((t) => t.account === account && t.usedBy !== null)
+      .sort((a, b) => b.lastUsed - a.lastUsed)[0];
+    return latest && Date.now() - latest.lastUsed < DOWNLOAD_MS ? latest.usedBy : null;
   }
 
   /** Lists saved tabs again; each opens when it's next used. One a user opened by hand isn't. */
@@ -722,6 +744,7 @@ export class AccountBrowsers {
     this.save();
     this.stopping = true;
     this.open.clear();
+    await this.downloads?.settle(waitMs / 3);
     await Promise.all(
       all.map(async ([name, opening]) => {
         const closed = opening.then(
@@ -810,6 +833,8 @@ export class AccountBrowsers {
       }
       throw new Error(`Agent Chrome couldn't start the ${account.name} browser: ${text.split("\n")[0]}`);
     }
+    // Patchright deletes downloads with its temporary folder when the browser closes.
+    context.on("download", (download) => this.downloads?.take(download, account.name, this.downloader(account.name, download.page())));
     // Hold every dialog for handle_dialog. Playwright dismisses a dialog nothing listens for, and a
     // listener on the page itself comes too late for a page that opens one while it first loads,
     // so the listener is on the whole browser, from the start.
