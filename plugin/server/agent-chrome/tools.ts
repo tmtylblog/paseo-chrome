@@ -11,6 +11,7 @@ import { checkProfile, describeHealth, loadSqlite, localHealthFile, readReport }
 import type { Downloads } from "./downloads";
 import type { HumanInput, WindowRef } from "./input";
 import { pcName, windowTitle } from "./launch";
+import { hideOnePassword } from "./one-password";
 import type { Pacing } from "./pacing";
 import type { PcSettings } from "./pc-settings";
 import { Sessions } from "./sessions";
@@ -438,6 +439,10 @@ export class AgentChromeTools {
     // A sleeping tab loads again, as a new page, so `page` is only read after this.
     await this.deps.browsers.wake(tracked, accountOf(tracked));
     const { page } = tracked;
+    if (/^chrome-extension:/i.test(page.url())) throw new Error(`Tab ${tracked.id} is an extension's own page, which only the user may use.`);
+    // The user can fill logins with 1Password in scratch; agents can't.
+    const scratch = Boolean(accountOf(tracked).scratch);
+    if (scratch) await hideOnePassword(page);
     const title = windowTitle(tracked.account);
     const win = this.windowRef(tracked);
     const withWindow = <T>(fn: () => Promise<T>) => this.deps.browsers.exclusive(tracked.account, fn);
@@ -448,6 +453,7 @@ export class AgentChromeTools {
         await this.deps.pacing.ready(page);
         const challenge = await detectChallenge(page).catch(() => null);
         if (challenge) throw new Error(challengeMessage(tracked.id, challenge, title, pcName()));
+        if (scratch) await hideOnePassword(page);
         // Before typing, so that a form it submits, which loads another page, doesn't count.
         const doc = TYPES.has(name) ? ((await docOf(page)) ?? 0) : null;
         try {

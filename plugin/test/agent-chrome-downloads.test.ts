@@ -145,7 +145,7 @@ describe("downloads in a browser (headless)", () => {
       response.writeHead(200, { "Content-Type": "text/html" });
       response.end(
         `<title>files</title><a href="/file1">Get it</a> <a href="/slow">Slow one</a> <a href="/file2" target="_blank">In a new tab</a>
-         <button onclick="const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['made here']));a.download='export.json';a.click()">Export</button>`,
+         <button onclick="const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['made here']));a.download='export.json';a.click()">Export</button>`,
       );
     });
     await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));

@@ -124,6 +124,12 @@ The waiting times are in `plugin/server/agent-chrome/tab-policy.ts`.
 
 **Several PCs.** Each PC has its own browsers, sign-ins and tabs. With `tabsFolder` in the accounts file set to a folder they all reach, each PC writes its list there as `<PC>.json` about once a minute: title, site and path, project, session, and whether it's in use, idle, asleep or yours. Parameters, sign-in details and long codes are left out of addresses, and tabs you opened yourself are listed by site only.
 
+### 1Password in every browser
+
+Every Agent Chrome browser has 1Password's extension. Install it from the Chrome Web Store in at least one account on the PC; when a browser starts without it, the plugin gives it a copy of the newest one it finds in the other accounts (its program files only, never anything about who is signed in). An account that gets it this way still has to be signed in to 1Password once.
+
+The scratch profile gets it each time it starts, **for you only**: if 1Password's desktop app is unlocked, the extension may connect to it by itself. In scratch, `autofill_login` is refused, agents are told not to use 1Password, and its menus are taken off the page before each thing an agent does. That's a strong guard rather than a guarantee.
+
 ### Downloads
 
 Everything downloaded in Agent Chrome, by an agent or by you, is saved under its own name in one folder: `downloadsFolder` in the accounts file, which can be a folder all your PCs reach, or `Downloads\Paseo Browser Downloads` on the PC if that isn't set. (Patchright would otherwise keep downloads under random names in a temporary folder and delete them when the browser closes.)

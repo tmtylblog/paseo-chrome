@@ -7,6 +7,7 @@ import { keepSignIns, launchOptions, markCleanExit, seedProfile, windowTitle } f
 import { TabHelper, targetIdOf, writeTabHelper } from "./tab-helper";
 import { type Caller, callerKey, nextKeep, type TabFacts } from "./tab-policy";
 import type { Downloads } from "./downloads";
+import { ensureOnePassword } from "./one-password";
 import type { TabRecord, TabStore } from "./tab-store";
 import type { Foreground, Presented, WindowControl } from "./windows";
 
@@ -83,8 +84,6 @@ const CLOSE_WAIT_MS = 1500;
 
 /** A download with no tab of its own belongs to an agent that did something this recently. */
 const DOWNLOAD_MS = 30_000;
-/** A tab that downloads something this soon after it appeared was opened for that. */
-const NEW_TAB_MS = 5_000;
 /** How long the tab helper may take to answer. */
 const HELPER_WAIT_MS = 5_000;
 /** A new tab that hasn't appeared this long after every other tab went isn't going to. */
@@ -233,9 +232,7 @@ export class AccountBrowsers {
   private downloader(account: string, page: Page): string | null {
     const tracked = this.byPage.get(page);
     if (tracked?.usedBy) return tracked.usedBy;
-    // One the user opened, unless it has only just appeared: links that open a tab for a download
-    // don't say which page they were on.
-    if (tracked && Date.now() - tracked.lastUsed > NEW_TAB_MS) return null;
+    if (tracked) return null;
     const latest = this.list()
       .filter((t) => t.account === account && t.usedBy !== null)
       .sort((a, b) => b.lastUsed - a.lastUsed)[0];
@@ -874,6 +871,14 @@ export class AccountBrowsers {
     } catch (error) {
       this.log(`Agent Chrome couldn't load its tab helper for ${account.name}: ${String(error).split("\n")[0]}`);
     }
+    // Not waited for: it takes a few seconds, and pages work without it.
+    ensureOnePassword(context, dir, { tidy: Boolean(account.scratch), closing: (page) => this.closedHere.add(page) }).then(
+      (result) => {
+        if (result === "added") this.log(`Agent Chrome added 1Password to ${account.name}`);
+        if (result === "none to copy") this.log(`Agent Chrome's ${account.name} has no 1Password, and no other account here has one to copy`);
+      },
+      (error: unknown) => this.log(`Agent Chrome couldn't add 1Password to ${account.name}: ${String(error).split("\n")[0]}`),
+    );
     const title = windowTitle(account.name);
     const pid = this.windows ? await this.windows.pidOf(title).catch(() => null) : null;
     // The account's one window, the one with its name in the title.

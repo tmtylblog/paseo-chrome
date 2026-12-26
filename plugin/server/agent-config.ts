@@ -138,7 +138,7 @@ function agentChromeGuidance(options: {
   downloadsFolder?: string;
 }): string {
   const scratchRules =
-    "a Chrome with no logins, shared with other agents and wiped every time it starts. Never sign in to anything there and don't enter personal details.";
+    "a Chrome with no logins, shared with other agents and wiped every time it starts. Never sign in to anything there and don't enter personal details. 1Password is installed there for the user only: never use it.";
   const which = options.chosen
     ? options.scratch
       ? `The user set this session to the scratch profile: ${scratchRules} If a task needs a login, stop and ask the user to pick an account for this session.`
