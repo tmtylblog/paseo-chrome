@@ -47,6 +47,15 @@ export interface Dialog {
   page(): Page | null;
 }
 
+export interface Download {
+  suggestedFilename(): string;
+  /** Resolves once it's finished: null, or why it failed. */
+  failure(): Promise<string | null>;
+  /** The finished file, in Patchright's temporary folder. */
+  path(): Promise<string>;
+  page(): Page;
+}
+
 export interface Frame {
   url(): string;
   name(): string;
@@ -129,6 +138,7 @@ export interface BrowserContext {
   waitForEvent(event: "page", options?: { timeout?: number }): Promise<Page>;
   close(): Promise<void>;
   on(event: "page", listener: (page: Page) => void): unknown;
+  on(event: "download", listener: (download: Download) => void): unknown;
   on(event: "dialog", listener: (dialog: Dialog) => void): unknown;
   on(event: "close", listener: () => void): unknown;
 }

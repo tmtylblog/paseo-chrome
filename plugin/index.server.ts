@@ -3,6 +3,7 @@ import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/se
 import { AGENT_CHROME_SERVER_NAME, CHROME_MCP_SERVER_NAME, withAgentChrome, withRealChrome } from "./server/agent-config";
 import { type Account, AccountsStore, agentChromeHome, profileDir } from "./server/agent-chrome/accounts";
 import { AccountBrowsers } from "./server/agent-chrome/browsers";
+import { Downloads } from "./server/agent-chrome/downloads";
 import { createAgentChromeHandler } from "./server/agent-chrome/handler";
 import { startDailyHealth } from "./server/agent-chrome/health";
 import { HumanInput } from "./server/agent-chrome/input";
@@ -54,14 +55,16 @@ export default function contribute(server: PluginServerContext) {
   const pc = new PcSettings(log);
   const quiet = () => pc.focusNever();
   const windows = process.platform === "win32" ? new PowerShellWindows(agentChromeHome(), log) : null;
+  const downloads = new Downloads(() => accounts.downloadsFolder(), log);
+  downloads.start();
   // Patchright is loaded from the plugin folder at runtime, never bundled (see browser-types.ts).
   const browsers = new AccountBrowsers((dir, options) => loadPatchright(home).launchPersistentContext(dir, options), log, false, windows, quiet, {
     store: new TabStore(log),
     keepOpen: () => accounts.keepOpen(),
-  });
+  }, downloads);
   const sessions = new Sessions();
   const agentChrome = createAgentChromeHandler(
-    new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc, sessions }),
+    new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc, sessions, downloads }),
   );
   // Paseo hands its API to hooks rather than to the plugin, so the latest one is kept for the tab
   // keeper. Until the first hook runs it has no list of sessions, and closes nothing on a guess.
@@ -246,6 +249,7 @@ export default function contribute(server: PluginServerContext) {
         allowPaseoBrowser,
         // Paseo saves these with the agent, so they last as long as it does.
         who: { session, agent: randomUUID() },
+        downloadsFolder: downloads.folder(),
         ...(only ? { only } : {}),
       }),
     };
@@ -257,6 +261,7 @@ export default function contribute(server: PluginServerContext) {
     removeHook();
     for (const remove of removeListeners) remove();
     keeper.stop();
+    downloads.stop();
     stopHealth();
     endpoint?.close();
     bridge.stop();
