@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { BrowserContext, Dialog, Page } from "./browser-types";
 import { agentChromeHome, profileDir, SCRATCH, type Account } from "./accounts";
 import { loadSqlite } from "./health";
-import { keepSignIns, launchOptions, markCleanExit, seedProfile, windowTitle } from "./launch";
+import { keepSignIns, launchOptions, markCleanExit, seedProfile, setDownloadFolder, windowTitle } from "./launch";
 import { TabHelper, targetIdOf, writeTabHelper } from "./tab-helper";
 import { type Caller, callerKey, nextKeep, type TabFacts } from "./tab-policy";
 import type { Downloads } from "./downloads";
@@ -810,6 +810,13 @@ export class AccountBrowsers {
     } catch (error) {
       this.log(`Agent Chrome couldn't mark the ${account.name} profile as closed cleanly: ${String(error).split("\n")[0]}`);
     }
+    if (this.downloads) {
+      try {
+        setDownloadFolder(dir, this.downloads.folder());
+      } catch (error) {
+        this.log(`Agent Chrome couldn't set ${account.name}'s download folder: ${String(error).split("\n")[0]}`);
+      }
+    }
     if (this.remember && !account.scratch) {
       try {
         keepSignIns(dir, loadSqlite());
@@ -830,8 +837,9 @@ export class AccountBrowsers {
       }
       throw new Error(`Agent Chrome couldn't start the ${account.name} browser: ${text.split("\n")[0]}`);
     }
-    // Patchright deletes downloads with its temporary folder when the browser closes.
-    context.on("download", (download) => this.downloads?.take(download, account.name, this.downloader(account.name, download.page())));
+    await this.downloads?.attach(context, account.name, (page) => this.downloader(account.name, page)).catch((error: unknown) => {
+      this.log(`Agent Chrome can't keep ${account.name}'s downloads: ${String(error).split("\n")[0]}`);
+    });
     // Hold every dialog for handle_dialog. Playwright dismisses a dialog nothing listens for, and a
     // listener on the page itself comes too late for a page that opens one while it first loads,
     // so the listener is on the whole browser, from the start.

@@ -123,10 +123,32 @@ export function markCleanExit(dir: string): boolean {
   if (profile.exit_type === "Normal" && profile.exited_cleanly === true) return false;
   profile.exit_type = "Normal";
   profile.exited_cleanly = true;
-  // Written next to it and renamed over it, so a failed write never leaves a broken Preferences.
+  writePreferences(file, prefs);
+  return true;
+}
+
+/** Written next to it and renamed over it, so a failed write never leaves a broken Preferences. */
+function writePreferences(file: string, prefs: object): void {
   const temporary = `${file}.agent-chrome-${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(prefs));
   renameSync(temporary, file);
+}
+
+/**
+ * Sets where Chrome saves downloads, without asking each time, as its Settings page would. Done
+ * before Chrome starts on the profile; one that has no Preferences yet gets them. True if it changed
+ * anything.
+ */
+export function setDownloadFolder(dir: string, folder: string): boolean {
+  const file = join(dir, "Default", "Preferences");
+  const prefs = (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}) as Record<string, Record<string, unknown> | undefined>;
+  if (!prefs || typeof prefs !== "object") throw new Error("Preferences isn't a JSON object");
+  const { download, savefile } = prefs;
+  if (download?.default_directory === folder && download.prompt_for_download === false && savefile?.default_directory === folder) return false;
+  prefs.download = { ...download, default_directory: folder, prompt_for_download: false, directory_upgrade: true };
+  prefs.savefile = { ...savefile, default_directory: folder };
+  mkdirSync(join(dir, "Default"), { recursive: true });
+  writePreferences(file, prefs);
   return true;
 }
 
