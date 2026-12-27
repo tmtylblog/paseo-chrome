@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import type { ElementHandle, Frame, Locator, Page } from "./browser-types";
+import { AD_SCREEN_LABEL, AD_SCREEN_REFUSAL, isAdScreen, type OffLimits } from "../ad-screens";
 import type { JsonRpcMessage } from "../chrome-bridge";
 import type { AgentIdentity } from "../http-endpoint";
 import type { SettingsStore } from "../settings";
@@ -297,6 +298,8 @@ export interface ToolDeps {
   sessions?: Sessions;
   /** Keeps downloaded files and says where they are. */
   downloads?: Downloads;
+  /** The pages agents must stay off. Only tests pass their own. */
+  offLimits?: OffLimits;
 }
 
 /** Agents don't close tabs: tab-keeper.ts does, once the session they belong to has ended. */
@@ -309,6 +312,11 @@ const ACTS = new Set(["click", "click_at", "drag", "scroll_at", "hover", "fill",
 const TYPES = new Set(["fill", "type_text", "autofill_login", "upload_file", "drag"]);
 /** Tools that leave the page as it is, so they're fine on a tab kept for another session. */
 const ONLY_LOOKS = new Set(["take_snapshot", "take_screenshot", "wait_for"]);
+/** Where the link an element is, or is in, leads. */
+const LINK_ADDRESS = (el: unknown): string | null => {
+  const link = (el as { closest?: (selector: string) => { href?: unknown } | null }).closest?.("a[href], area[href]");
+  return typeof link?.href === "string" ? link.href : null;
+};
 /** With this many tabs, new_page reminds the agent to reuse them. */
 const MANY_TABS = 5;
 
@@ -378,7 +386,7 @@ export class AgentChromeTools {
       case "list_pages":
         return text(this.describePages(allowed, caller, typeof args.account === "string" ? this.pick(allowed, args.account, project, true).name : undefined));
       case "new_page": {
-        const url = checkUrl(args.url);
+        const url = this.address(args.url);
         const chosen = this.pick(allowed, args.account, project, false);
         if (!args.newTab) {
           const reused = await this.reuse(chosen, url, caller, args);
@@ -389,6 +397,7 @@ export class AgentChromeTools {
         await this.deps.browsers.exclusive(chosen.name, async () => {
           await this.navigate(tracked, () => untilDialog(tracked, tracked.page.waitForLoadState("domcontentloaded", { timeout: timeoutOf(args) })));
         });
+        await this.stayOffAdScreens(tracked, true);
         const note = tracked.dialog ? dialogNote(tracked) : await this.challengeNote(tracked);
         const mine = this.deps.browsers.list().filter((t) => t.account === chosen.name && t.usedBy === callerKey(caller) && t.owner === project).length;
         const many = mine >= MANY_TABS ? `\nYou have ${mine} tabs open in ${chosen.name}. Move one you've finished with to the next page with navigate_page instead of opening more.` : "";
@@ -408,7 +417,7 @@ export class AgentChromeTools {
           }
           shown = this.deps.browsers
             .list()
-            .filter((p) => p.account === chosen.name && this.canSee(p, allowed, caller) && !this.takenBy(p, caller) && !keptForAnother(factsOf(p), caller, this.sessions))
+            .filter((p) => p.account === chosen.name && !this.offLimits(urlOf(p)) && this.canSee(p, allowed, caller) && !this.takenBy(p, caller) && !keptForAnother(factsOf(p), caller, this.sessions))
             // The agent's own latest tab, before any other of its project's.
             .sort((a, b) => Number(b.usedBy === callerKey(caller)) - Number(a.usedBy === callerKey(caller)) || b.lastUsed - a.lastUsed)[0];
           if (!shown) throw new Error(`This project has no tab in ${chosen.name}. Open the page the user needs with new_page, then call show_window with its pageId.`);
@@ -436,6 +445,22 @@ export class AgentChromeTools {
     }
 
     const tracked = this.page(args.pageId, allowed, caller, name);
+    let content: Content[] = [];
+    let failed: { error: unknown } | null = null;
+    try {
+      content = await this.use(name, args, caller, allowed, tracked);
+    } catch (error) {
+      failed = { error };
+    }
+    // First, since either may say what's on the page it ended up at.
+    await this.stayOffAdScreens(tracked, !ONLY_LOOKS.has(name));
+    if (failed) throw failed.error;
+    return content;
+  }
+
+  /** A tool that works in one tab, which `caller` may use. */
+  private async use(name: string, args: Args, caller: Caller, allowed: Account[], tracked: TrackedPage): Promise<Content[]> {
+    const accountOf = (t: TrackedPage) => allowed.find((a) => a.name === t.account)!;
     // A sleeping tab loads again, as a new page, so `page` is only read after this.
     await this.deps.browsers.wake(tracked, accountOf(tracked));
     const { page } = tracked;
@@ -451,6 +476,8 @@ export class AgentChromeTools {
       withWindow(async () => {
         if (tracked.handoff) throw new Error(handoffMessage(tracked.id));
         await this.deps.pacing.ready(page);
+        // It may have gone there by itself in the meantime.
+        if (this.offLimits(page.url())) throw new Error(AD_SCREEN_REFUSAL);
         const challenge = await detectChallenge(page).catch(() => null);
         if (challenge) throw new Error(challengeMessage(tracked.id, challenge, title, pcName()));
         if (scratch) await hideOnePassword(page);
@@ -475,7 +502,7 @@ export class AgentChromeTools {
         if (tracked.handoff) throw new Error(handoffMessage(tracked.id));
         await withWindow(() =>
           this.navigate(tracked, async () => {
-            if (type === "url") await page.goto(checkUrl(args.url), opts).catch(unlessDownload);
+            if (type === "url") await page.goto(this.address(args.url), opts).catch(unlessDownload);
             else if (type === "back") await page.goBack(opts);
             else if (type === "forward") await page.goForward(opts);
             else if (type === "reload") await page.reload(opts);
@@ -516,6 +543,7 @@ export class AgentChromeTools {
         return [{ type: "image", data: image.toString("base64"), mimeType: "image/png" }];
       }
       case "click":
+        await this.checkLink(this.element(tracked, args.uid));
         await act(() => this.deps.input.click(page, win, this.element(tracked, args.uid), { clickCount: args.dblClick ? 2 : 1 }));
         return text(`Clicked ${args.uid} in tab ${tracked.id}.${dialogNote(tracked)}`);
       case "click_at": {
@@ -686,6 +714,7 @@ export class AgentChromeTools {
         }),
       );
       this.moved(tracked, url);
+      await this.stayOffAdScreens(tracked, true);
       // Where another project had been in it is that project's business, "back" included.
       const handedOver = owner !== caller.project;
       if (handedOver) await forgetHistory(tracked.page);
@@ -694,6 +723,38 @@ export class AgentChromeTools {
       return `Using tab ${tracked.id} in ${account.name}, ${where}. It's yours now. Pass newTab: true if you need a separate tab.${failed}${note}`;
     }
     return null;
+  }
+
+  private offLimits(url: unknown): boolean {
+    return (this.deps.offLimits ?? isAdScreen)(url);
+  }
+
+  /** The web address an agent asked for, if it may open it. */
+  private address(value: unknown): string {
+    const url = checkUrl(value);
+    if (this.offLimits(url)) throw new Error(AD_SCREEN_REFUSAL);
+    return url;
+  }
+
+  /** Refuses a click on a link to a page that's off limits, before it loads. */
+  private async checkLink(element: Locator): Promise<void> {
+    const href = await element.evaluate(LINK_ADDRESS).catch(() => null);
+    if (this.offLimits(href)) throw new Error(AD_SCREEN_REFUSAL);
+  }
+
+  /**
+   * Refuses the call if the tab is now on a page agents must stay off, whatever way it got there. If
+   * the call may have sent it there, by a redirect, a script or a button, the tab is emptied, so it
+   * doesn't stay open in the agent's hands. Otherwise it's left alone: the user may be using it.
+   */
+  private async stayOffAdScreens(tracked: TrackedPage, sentThere: boolean): Promise<void> {
+    if (!this.offLimits(urlOf(tracked))) return;
+    if (sentThere && !tracked.asleep && !tracked.handoff) {
+      await this.deps.browsers
+        .exclusive(tracked.account, () => tracked.page.goto("about:blank", { timeout: 10_000 }))
+        .catch(() => undefined);
+    }
+    throw new Error(AD_SCREEN_REFUSAL);
   }
 
   /** Notes that the tab was sent to another page: nothing typed is left, and its keep-open site may differ. */
@@ -776,6 +837,8 @@ export class AgentChromeTools {
     if (!tracked || !visible) {
       throw new Error(`Tab ${id} isn't one this project can use, or another project has taken it over since. Open the page with new_page, or call list_pages.`);
     }
+    // Before anything else, and without waking it, which would load it.
+    if (this.offLimits(urlOf(tracked))) throw new Error(`${AD_SCREEN_REFUSAL} Tab ${id} is on a Google ad screen, so leave it alone; open other pages with new_page.`);
     if (this.takenBy(tracked, caller)) {
       throw new Error(`Tab ${id} is in use by another session. Open the page you need with new_page, which gives you a tab of your own.`);
     }
@@ -844,7 +907,7 @@ export class AgentChromeTools {
         p.usedBy === callerKey(caller) && caller.agent !== null ? "yours" : this.takenBy(p, caller) ? "in use by another session" : keptForAnother(factsOf(p), caller, this.sessions) ? "another session's" : "",
         p.asleep ? "asleep, loads when used" : "",
       ].filter(Boolean);
-      return `${p.id} [${p.account}]: ${urlOf(p)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+      return `${p.id} [${p.account}]: ${this.offLimits(urlOf(p)) ? AD_SCREEN_LABEL : urlOf(p)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
     });
     const hidden = all.length - visible.length;
     if (hidden > 0) lines.push(`(${hidden} other tab${hidden === 1 ? "" : "s"} hidden: they weren't opened by this project)`);
