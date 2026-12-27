@@ -134,10 +134,10 @@ The scratch profile gets it each time it starts, **for you only**: if 1Password'
 
 ### Downloads
 
-Everything downloaded in Agent Chrome, by an agent or by you, is saved under its own name in one folder: `downloadsFolder` in the accounts file, which can be a folder all your PCs reach, or `Downloads\Paseo Browser Downloads` on the PC if that isn't set. (Patchright would otherwise keep downloads under random names in a temporary folder and delete them when the browser closes.)
+Everything downloaded in Agent Chrome, by an agent or by you, is saved under its own name in one folder: `downloadsFolder` in the accounts file, which can be a folder all your PCs reach, or `Downloads\Paseo Browser Downloads` on the PC if that isn't set. Chrome saves them there itself, so its own Downloads list and "Show in folder" are right too; if Chrome asks whether to keep a file, only you can answer, in that window. (Patchright would otherwise keep downloads under random names in a temporary folder and delete them when the browser closes.)
 
 - Nothing is overwritten: a second `invoice.pdf` becomes `invoice (1).pdf`, also when two PCs save one at the same moment. A file only appears once it's complete.
-- If the folder can't be reached, the file waits in `%LOCALAPPDATA%\AgentChrome\Downloads` and is moved within a minute of the folder being back.
+- If the folder can't be reached, the file waits in `%LOCALAPPDATA%\AgentChrome\Downloads` and is moved within a minute of the folder being back; Chrome's own list then shows it under a random name as "Deleted". If the folder goes away while a browser is open, the first download fails and the agent is told to try again.
 - The agent whose tab it came from gets the file's path in its next reply. An address that turns out to be a file downloads it.
 - A download still running when Paseo stops or the browser is closed is lost.
 - Every account and project shares the folder, so anyone who can open it can see all of them. Files come from websites: treat them as untrusted.

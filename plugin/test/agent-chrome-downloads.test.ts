@@ -9,10 +9,11 @@ import { basename, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { withAgentChrome } from "../server/agent-config";
 import { AccountsStore, parseConfig } from "../server/agent-chrome/accounts";
-import type { Download } from "../server/agent-chrome/browser-types";
+import type { BrowserContext } from "../server/agent-chrome/browser-types";
 import { AccountBrowsers } from "../server/agent-chrome/browsers";
 import { Downloads, place, safeName } from "../server/agent-chrome/downloads";
 import { createAgentChromeHandler } from "../server/agent-chrome/handler";
+import { setDownloadFolder } from "../server/agent-chrome/launch";
 import { HumanInput } from "../server/agent-chrome/input";
 import { Pacing } from "../server/agent-chrome/pacing";
 import { AgentChromeTools } from "../server/agent-chrome/tools";
@@ -21,6 +22,8 @@ import { guardTreeKills } from "../server/end-process";
 import { SettingsStore } from "../server/settings";
 
 guardTreeKills();
+
+const files = (folder: string) => (existsSync(folder) ? readdirSync(folder).sort() : []);
 
 describe("downloads: files", () => {
   let home: string;
@@ -35,11 +38,35 @@ describe("downloads: files", () => {
     writeFileSync(path, content);
     return path;
   };
-  const fake = (name: string, content: string, failure: string | null = null): Download => {
-    const path = file(content);
-    return { suggestedFilename: () => name, failure: async () => failure, path: async () => path, page: () => null } as unknown as Download;
-  };
-  const files = (folder: string) => (existsSync(folder) ? readdirSync(folder).sort() : []);
+  /** A browser that saves the way Chrome does, in the mode it was last told. */
+  async function browser(downloads: Downloads, folder: () => string, agent: () => string | null = () => "a1") {
+    const heard: Record<string, ((event: object) => void)[]> = {};
+    const on = (event: string, listener: (event: never) => void) => void (heard[event] ??= []).push(listener as (event: object) => void);
+    const emit = (event: string, value: object = {}) => (heard[event] ?? []).forEach((listener) => listener(value));
+    let mode: { behavior: string; downloadPath?: string } = { behavior: "" };
+    const session = { on, send: async (_method: string, params: typeof mode) => void (mode = params) };
+    await downloads.attach({ on, browser: () => ({ newBrowserCDPSession: async () => session }) } as unknown as BrowserContext, "alpha", agent);
+    return {
+      mode: () => mode.behavior,
+      close: () => emit("close"),
+      begin(name: string, { patchrightFirst = false } = {}) {
+        const guid = `guid-${n++}`;
+        const url = "https://example.com/file";
+        const both = [() => emit("Browser.downloadWillBegin", { guid, url, suggestedFilename: name }), () => emit("download", { url: () => url, suggestedFilename: () => name, page: () => null })];
+        for (const announce of patchrightFirst ? both.reverse() : both) announce();
+        const progress = (state: string, more: object = {}) => emit("Browser.downloadProgress", { guid, state, receivedBytes: 1, totalBytes: 2, ...more });
+        return {
+          progress,
+          async finish(content: string) {
+            if (mode.behavior === "default") return progress("completed", { filePath: await place(file(content), folder(), name) });
+            const path = join(mode.downloadPath!, guid);
+            writeFileSync(path, content);
+            progress("completed", { filePath: path });
+          },
+        };
+      },
+    };
+  }
 
   it("turn a site's name for a file into a safe one", () => {
     assert.equal(safeName("Invoice 12.pdf"), "Invoice 12.pdf");
@@ -65,7 +92,9 @@ describe("downloads: files", () => {
     const shared = join(home, "shared");
     const inbox = join(home, "inbox-1");
     const downloads = new Downloads(() => shared, () => {}, { inbox });
-    downloads.take(fake("data.csv", "1,2"), "alpha", "a1");
+    const chrome = await browser(downloads, () => shared);
+    assert.equal(chrome.mode(), "default", "Chrome saves there itself");
+    await chrome.begin("data.csv").finish("1,2");
     assert.equal(await downloads.note("a2"), "", "not another agent's business");
     assert.equal(await downloads.note("a1"), `\n\nDownloaded: ${join(shared, "data.csv")}`);
     assert.equal(await downloads.note("a1"), "");
@@ -73,16 +102,50 @@ describe("downloads: files", () => {
     assert.deepEqual(files(inbox), []);
   });
 
+  it("belong to the agent whose tab they came from, whichever announcement comes first", async () => {
+    const shared = join(home, "whose");
+    const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-w") });
+    let agent = "a1";
+    const chrome = await browser(downloads, () => shared, () => agent);
+    const one = chrome.begin("same.csv");
+    agent = "a2";
+    const two = chrome.begin("same.csv", { patchrightFirst: true });
+    await two.finish("two");
+    await one.finish("one");
+    assert.equal(readFileSync(/Downloaded: (.+)/.exec(await downloads.note("a1"))![1], "utf8"), "one");
+    assert.equal(readFileSync(/Downloaded: (.+)/.exec(await downloads.note("a2"))![1], "utf8"), "two");
+  });
+
+  it("that Chrome holds back are for the user to answer, and don't hold up every reply", async () => {
+    const shared = join(home, "held");
+    const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-h") });
+    const held = (await browser(downloads, () => shared)).begin("setup.exe");
+    held.progress("inProgress", { receivedBytes: 2 });
+    assert.match(await downloads.note("a1", 100), /setup\.exe has arrived, but Chrome is asking whether to keep it\. Only the user/);
+    const asked = Date.now();
+    assert.equal(await downloads.note("a1"), "", "said once");
+    assert.ok(Date.now() - asked < 1000);
+    await downloads.settle(5000);
+    assert.ok(Date.now() - asked < 1000, "closing doesn't wait for it");
+    await held.finish("kept");
+    assert.equal(await downloads.note("a1"), `\n\nDownloaded: ${join(shared, "setup.exe")}`);
+  });
+
   it("are only reported once they're where they'll stay, however slow the shared folder is", async () => {
-    const shared = join(home, "slow-share");
+    const blocker = join(home, "slow-blocker");
+    writeFileSync(blocker, "");
+    let shared = join(blocker, "x");
     const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-slow") });
+    const chrome = await browser(downloads, () => shared);
+    shared = join(home, "slow-share");
     const move = downloads.moveWaiting.bind(downloads);
     downloads.moveWaiting = async () => {
       await new Promise((resolve) => setTimeout(resolve, 600));
       await move();
     };
-    downloads.take(fake("big.zip", "z"), "alpha", "a1");
+    await chrome.begin("big.zip").finish("z");
     assert.match(await downloads.note("a1", 150), /Still downloading: big\.zip/);
+    await downloads.settle(5000);
     assert.equal(await downloads.note("a1"), `\n\nDownloaded: ${join(shared, "big.zip")}`);
   });
 
@@ -92,22 +155,57 @@ describe("downloads: files", () => {
     let shared = join(blocker, "x");
     const inbox = join(home, "inbox-2");
     const downloads = new Downloads(() => shared, () => {}, { inbox });
-    downloads.take(fake("later.txt", "kept"), "alpha", "a1");
+    const chrome = await browser(downloads, () => shared);
+    assert.equal(chrome.mode(), "allowAndName", "Chrome saves on this PC");
+    await chrome.begin("later.txt").finish("kept");
     const note = await downloads.note("a1");
     assert.ok(note.includes(`Downloaded: ${join(inbox, "later.txt")} (it moves to`), note);
-    assert.deepEqual(files(inbox), ["later.txt"]);
+    assert.deepEqual(files(inbox), [".partial", "later.txt"]);
+    assert.deepEqual(files(join(inbox, ".partial")), []);
     shared = join(home, "back");
     await downloads.moveWaiting();
-    assert.deepEqual([files(inbox), files(shared)], [[], ["later.txt"]]);
+    assert.deepEqual([files(inbox), files(shared)], [[".partial"], ["later.txt"]]);
     assert.equal(readFileSync(join(shared, "later.txt"), "utf8"), "kept");
   });
 
   it("say so when a download fails, and don't leave anything behind", async () => {
     const shared = join(home, "failed");
     const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-3") });
-    downloads.take(fake("big.zip", "x", "canceled"), "alpha", "a1");
-    assert.match(await downloads.note("a1"), /The download of big\.zip failed: it was cancelled/);
+    (await browser(downloads, () => shared)).begin("big.zip").progress("canceled");
+    assert.match(await downloads.note("a1"), /The download of big\.zip failed: it was cancelled or cut off/);
     assert.deepEqual(files(shared), []);
+  });
+
+  it("wait on this PC from then on when the shared folder goes away while Chrome runs", async () => {
+    let shared = join(home, "there");
+    const downloads = new Downloads(() => shared, () => {}, { inbox: join(home, "inbox-4") });
+    const chrome = await browser(downloads, () => shared);
+    assert.equal(chrome.mode(), "default");
+    const blocker = join(home, "blocker-2");
+    writeFileSync(blocker, "");
+    shared = join(blocker, "x");
+    chrome.begin("report.pdf").progress("canceled");
+    assert.match(await downloads.note("a1"), /report\.pdf failed: the downloads folder can't be reached\. Download it again/);
+    assert.equal(chrome.mode(), "allowAndName");
+    await chrome.begin("report.pdf").finish("second try");
+    assert.match(await downloads.note("a1"), /Downloaded: .*report\.pdf \(it moves to/);
+  });
+
+  it("folder is set in the profile, and the rest of its settings stay", () => {
+    const dir = join(home, "profile");
+    assert.equal(setDownloadFolder(dir, "C:\\one"), true, "a profile Chrome hasn't opened yet");
+    const prefs = join(dir, "Default", "Preferences");
+    writeFileSync(prefs, JSON.stringify({ profile: { name: "alpha" }, download: { default_directory: "C:\\one", prompt_for_download: true, extra: 1 } }));
+    assert.equal(setDownloadFolder(dir, "C:\\two"), true);
+    assert.deepEqual(JSON.parse(readFileSync(prefs, "utf8")), {
+      profile: { name: "alpha" },
+      download: { default_directory: "C:\\two", prompt_for_download: false, directory_upgrade: true, extra: 1 },
+      savefile: { default_directory: "C:\\two" },
+    });
+    assert.equal(setDownloadFolder(dir, "C:\\two"), false, "nothing to change");
+    writeFileSync(prefs, "{ broken");
+    assert.throws(() => setDownloadFolder(dir, "C:\\two"));
+    assert.equal(readFileSync(prefs, "utf8"), "{ broken");
   });
 
   it("folder comes from the accounts file, and agents are told it", () => {
@@ -163,6 +261,11 @@ describe("downloads in a browser (headless)", () => {
     });
     await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
     siteUrl = `http://127.0.0.1:${(site.address() as AddressInfo).port}`;
+    startPlugin();
+  });
+
+  /** As when Paseo starts: once its browsers were closed for a stop, the old one opens no more. */
+  function startPlugin() {
     const accounts = new AccountsStore();
     const settings = new SettingsStore(home);
     settings.update({ restrictToOwnTabs: true });
@@ -170,7 +273,7 @@ describe("downloads in a browser (headless)", () => {
     downloads = new Downloads(() => accounts.downloadsFolder(), log);
     browsers = new AccountBrowsers(async (dir, options) => (await import("patchright")).chromium.launchPersistentContext(dir, options), log, true, null, () => false, null, downloads);
     handle = createAgentChromeHandler(new AgentChromeTools({ accounts, browsers, input: new HumanInput(null, Math.random), settings, pacing: new Pacing(Math.random, 0), downloads }));
-  });
+  }
 
   after(async () => {
     await browsers?.closeAll(5000);
@@ -234,6 +337,33 @@ describe("downloads in a browser (headless)", () => {
     await browsers.closeAll(5000);
     assert.equal(readFileSync(slow, "utf8"), "first half, second half");
     assert.deepEqual(readdirSync(shared).sort(), ["Statement Q4 (1).csv", "Statement Q4 (2).csv", "Statement Q4.csv", "export.json", "slow.bin"]);
-    assert.deepEqual(readdirSync(downloads.inbox), []);
+    assert.deepEqual(files(downloads.inbox), []);
+  });
+
+  it("look right in Chrome's own list, and go to a new folder in a profile Chrome has used before", async () => {
+    const moved = join(home, "moved");
+    const config = join(home, "accounts.json");
+    writeFileSync(config, readFileSync(config, "utf8").replace(JSON.stringify(shared), JSON.stringify(moved)));
+    startPlugin();
+    const opened = await call("new_page", { url: siteUrl + "/" });
+    assert.equal(opened.isError, false, opened.text);
+    const path = await download(Number(/tab (\d+)/.exec(opened.text)![1]), "Get it");
+    assert.equal(path, join(moved, "Statement Q4.csv"));
+
+    // One that really is gone, to see that the list would say so.
+    rmSync(join(shared, "export.json"));
+    // Agents can't open this page; the user can.
+    const context = (await browsers.tabs("alpha"))[0].context();
+    const page = await context.newPage();
+    await (page as unknown as { goto(url: string): Promise<unknown> }).goto("chrome://downloads/");
+    const list = `(() => { const out = []; const visit = (root) => { for (const el of root.querySelectorAll("*")) { if (el.localName === "downloads-item") out.push(el.shadowRoot.querySelector("#file-link, #name")?.textContent.trim() + (el.shadowRoot.querySelector("#tag")?.textContent.trim() ? " DELETED" : "")); else if (el.shadowRoot) visit(el.shadowRoot); } }; visit(document); return out; })()`;
+    let names: string[] = [];
+    for (let i = 0; i < 50 && !names.some((name) => name.endsWith("DELETED")); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      names = (await page.evaluate(list)) as string[];
+    }
+    assert.equal(names[0], "Statement Q4.csv", names.join(" | "));
+    assert.deepEqual(names.filter((name) => /DELETED|^[0-9a-f-]{36}/.test(name)), ["export.json DELETED"], names.join(" | "));
+    await page.close();
   });
 });
