@@ -48,11 +48,8 @@ export interface Dialog {
 }
 
 export interface Download {
+  url(): string;
   suggestedFilename(): string;
-  /** Resolves once it's finished: null, or why it failed. */
-  failure(): Promise<string | null>;
-  /** The finished file, in Patchright's temporary folder. */
-  path(): Promise<string>;
   page(): Page;
 }
 
@@ -83,6 +80,7 @@ type NavigationOptions = { timeout?: number; waitUntil?: "load" | "domcontentloa
 /** A raw DevTools session (Playwright's CDPSession). */
 export interface CDPSession {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  on(event: string, listener: (event: object) => void): unknown;
   detach(): Promise<void>;
 }
 
