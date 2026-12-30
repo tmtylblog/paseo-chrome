@@ -17,7 +17,7 @@ import { TabKeeper } from "./server/agent-chrome/tab-keeper";
 import { TabStore } from "./server/agent-chrome/tab-store";
 import { AGENT_CHROME_TOOL_NAMES, AgentChromeTools } from "./server/agent-chrome/tools";
 import { PowerShellWindows } from "./server/agent-chrome/windows";
-import { appliedValue, parseBrowserChoice, planBrowsers, readBrowserSetting, recordApplied } from "./server/browser-choice";
+import { appliedValue, type BrowserChoice, parseBrowserChoice, planBrowsers, readBrowserSetting, recordApplied } from "./server/browser-choice";
 import { ChromeBridge } from "./server/chrome-bridge";
 import { chromeMcpCommand } from "./server/chrome-mcp";
 import { createHandler } from "./server/handler";
@@ -25,6 +25,7 @@ import { AGENT_CHROME_PATH, startMcpEndpoint, type McpEndpoint } from "./server/
 import { paseoHome, readOrCreateToken, supportsToolPreapproval } from "./server/paseo-home";
 import { listOpenSessions, projectNameFor } from "./server/project-name";
 import { SettingsStore } from "./server/settings";
+import { SessionPicks, withSessionBrowser } from "./server/session-browser";
 import { TabGroupHints } from "./server/tab-groups";
 import { TabOwnership } from "./server/tab-ownership";
 
@@ -46,7 +47,6 @@ export default function contribute(server: PluginServerContext) {
   });
   const tabGroups = new TabGroupHints();
   const settings = new SettingsStore(home);
-  const handle = createHandler({ bridge, settings, ownership, tabGroups });
 
   // Agent Chrome: a separate Chrome only agents use, one profile and window per account, and the
   // login-less scratch profile for projects no account lists. Off unless this PC has the local
@@ -63,12 +63,42 @@ export default function contribute(server: PluginServerContext) {
     keepOpen: () => accounts.keepOpen(),
   }, downloads);
   const sessions = new Sessions();
-  const agentChrome = createAgentChromeHandler(
+  const agentChromeTools = createAgentChromeHandler(
     new AgentChromeTools({ accounts, browsers, input: new HumanInput(windows, Math.random, quiet), settings, pacing: new Pacing(), pc, sessions, downloads }),
   );
   // Paseo hands its API to hooks rather than to the plugin, so the latest one is kept for the tab
   // keeper. Until the first hook runs it has no list of sessions, and closes nothing on a guess.
   let paseoApi: PluginHookContext["paseo"] | null = null;
+  // The browser picked for a session holds for its running agents too, from their next call on.
+  const picks = new SessionPicks(() => paseoApi?.workspaces ?? null);
+  const plan = (choice: BrowserChoice, project: string) => {
+    const projectAccounts = accounts.forProject(project);
+    return planBrowsers(choice, {
+      projectAccounts,
+      knownAccounts: accounts.all(),
+      agentChromeAvailable: projectAccounts.length > 0,
+      everydayEnabled: settings.isProjectEnabled(project),
+      log: () => {},
+    });
+  };
+  const agentChrome = withSessionBrowser(agentChromeTools, {
+    picks,
+    plan,
+    record: (session, value) => {
+      log(`A running agent's browser changed with its session's: ${value}`);
+      if (paseoApi) recordApplied(paseoApi.workspaces, session, value, log);
+    },
+  });
+  const handle = createHandler({
+    bridge,
+    settings,
+    ownership,
+    tabGroups,
+    picked: async (project, who) => {
+      const pick = await picks.of(who?.session);
+      return pick && plan(pick, project).everyday;
+    },
+  });
   const keeper = new TabKeeper({
     browsers,
     sessions,
@@ -149,43 +179,43 @@ export default function contribute(server: PluginServerContext) {
     const choice = parseBrowserChoice(await readBrowserSetting(paseo.workspaces, workspaceId, log));
     settings.remember(project);
     const projectAccounts = accounts.forProject(project);
-    const plan = planBrowsers(choice, {
+    const browsersFor = planBrowsers(choice, {
       projectAccounts,
       knownAccounts: accounts.all(),
       agentChromeAvailable: projectAccounts.length > 0,
       everydayEnabled: settings.isProjectEnabled(project),
       log,
     });
-    if (plan.choice.kind !== "project") log(`This session's browser choice applies to the ${config.provider} agent in ${project}: ${appliedValue(plan.choice, { everyday: plan.everyday, agentChrome: plan.agentChrome.map((a) => a.name) })}`);
-    else if (!plan.everyday) log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
+    if (browsersFor.choice.kind !== "project") log(`This session's browser choice applies to the ${config.provider} agent in ${project}: ${appliedValue(browsersFor.choice, { everyday: browsersFor.everyday, agentChrome: browsersFor.agentChrome.map((a) => a.name) })}`);
+    else if (!browsersFor.everyday) log(`Chrome is switched off for ${project}; not adding Chrome tools to ${config.provider} agent`);
 
     let next = request;
     let everydayAdded = false;
     let agentChromeAdded: string[] = [];
-    if (plan.everyday) {
+    if (browsersFor.everyday) {
       try {
-        next = await addRealChrome(next, project, plan.agentChrome.length > 0);
+        next = await addRealChrome(next, project, browsersFor.agentChrome.length > 0, workspaceId);
         everydayAdded = true;
       } catch (error) {
         // Never block agent creation on the browser.
         log(`Skipping Chrome tools for ${config.provider} agent: ${String(error)}`);
       }
     }
-    if (plan.agentChrome.length > 0) {
+    if (browsersFor.agentChrome.length > 0) {
       try {
-        next = await addAgentChrome(next, project, plan.agentChrome, plan.only, workspaceId);
-        agentChromeAdded = plan.agentChrome.map((account) => account.name);
+        next = await addAgentChrome(next, project, browsersFor.agentChrome, browsersFor.only, workspaceId);
+        agentChromeAdded = browsersFor.agentChrome.map((account) => account.name);
       } catch (error) {
         log(`Skipping Agent Chrome tools for ${config.provider} agent: ${String(error)}`);
       }
     }
     // For the folder tree to show; never waited for.
-    recordApplied(paseo.workspaces, workspaceId, appliedValue(plan.choice, { everyday: everydayAdded, agentChrome: agentChromeAdded }), log);
+    recordApplied(paseo.workspaces, workspaceId, appliedValue(browsersFor.choice, { everyday: everydayAdded, agentChrome: agentChromeAdded }), log);
     return next;
   });
 
   /** Adds the user's everyday Chrome (the chrome server). `agentChrome`: the agent gets Agent Chrome too. */
-  async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string, agentChromeHere: boolean): Promise<T> {
+  async function addRealChrome<T extends { config: Parameters<typeof withRealChrome>[0] }>(request: T, project: string, agentChromeHere: boolean, paseoSession: string | null): Promise<T> {
     const { config } = request;
     const { url } = await endpointReady;
     const session = await withTimeout(bridge.ensureStarted(), STARTUP_WAIT_MS);
@@ -206,6 +236,7 @@ export default function contribute(server: PluginServerContext) {
         preapprove,
         askBeforeRiskyTools,
         agentChrome: agentChromeHere,
+        session: paseoSession,
       }),
     };
   }

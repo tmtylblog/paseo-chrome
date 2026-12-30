@@ -103,6 +103,8 @@ export function withRealChrome(
     askBeforeRiskyTools: boolean;
     /** The agent also gets Agent Chrome, so the chrome tools are only for the user's own Chrome. */
     agentChrome?: boolean;
+    /** The agent's Paseo session, so the browser the user picks for it can be looked up. */
+    session?: string | null;
   },
 ): AgentSessionConfig {
   const preapproved = options.preapprove
@@ -124,6 +126,7 @@ export function withRealChrome(
         headers: {
           Authorization: `Bearer ${options.token}`,
           [PROJECT_HEADER]: encodeURIComponent(options.project),
+          ...(options.session ? { [SESSION_HEADER]: encodeURIComponent(options.session) } : {}),
         },
       },
     },

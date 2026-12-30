@@ -194,14 +194,14 @@ Logins stay in the profile. Google ties its Windows sessions to the device, so p
 
 You can pick the browser for one Paseo session (workspace) instead of the whole project. Another plugin (the folder tree) stores the pick in the workspace's metadata, and Paseo Chrome reads it when an agent is created there. It needs Paseo 0.21.6 or later; on older hosts, or if the metadata can't be read, agents get the project's default.
 
-| `paseo-chrome.browser` | What new agents in the session get |
+| `paseo-chrome.browser` | What agents in the session get |
 | --- | --- |
 | absent, or anything else | The project's default, as before |
 | `everyday` | Only your everyday Chrome, even if it's switched off for the project, with the guidance to use it for all web work. No Agent Chrome. |
 | `account:<name>` | Agent Chrome with only that account, even one whose list leaves the project out. No everyday Chrome. An unknown name gets the project's default. |
 | `scratch` | Agent Chrome with only the scratch profile. No everyday Chrome. |
 
-After deciding, the plugin writes what it applied to `paseo-chrome.applied` on the workspace, for the folder tree to show: the same values, or `project:<accounts>` / `everyday+project:<accounts>` (comma separated) when the project's default applied, or `none` when no browser tools were added. The choice is read once, when the agent is created; changing it affects new agents only.
+After deciding, the plugin writes what it applied to `paseo-chrome.applied` on the workspace, for the folder tree to show: the same values, or `project:<accounts>` / `everyday+project:<accounts>` (comma separated) when the project's default applied, or `none` when no browser tools were added. The choice also holds for agents already running in the session, from their next browser call: Agent Chrome is kept to the new account, the agent is told once that its browser changed, and `paseo-chrome.applied` is updated. Two limits: an agent keeps the tools it was started with, so one started without the everyday Chrome can't get it later (it's told to say so), and agents made before 25 December 2026 don't say which session they're in, so they stay on what they started with.
 
 What's enforced:
 

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import { hostname } from "node:os";
 import type { Readable } from "node:stream";
 import { endServer } from "./end-process";
 
@@ -29,6 +30,11 @@ interface Session {
 
 const PROTOCOL_VERSION = "2025-06-18";
 const REQUEST_TIMEOUT_MS = 5 * 60_000;
+/** Agents' own calls time out after a minute. */
+const CONNECT_WAIT_MS = 45_000;
+const WAITING_FOR_ALLOW =
+  `The user's Chrome hasn't let agents in yet. It's most likely showing them a dialog, "Allow remote debugging?", on ${process.env.COMPUTERNAME || hostname()}, which may be behind other windows. ` +
+  "Don't restart anything and don't keep trying. Ask the user in a popup to click Allow at that PC, with Done / Not now options, then make one new call; if a second dialog comes up, they need to click Allow on that one too, within a minute. If the page is one an Agent Chrome account can reach, use that instead: it needs no click.";
 
 /**
  * One Chrome DevTools MCP process shared by every agent on the daemon. Chrome asks the user to
@@ -44,6 +50,7 @@ export class ChromeBridge {
   private childStarted = 0;
   private session: Promise<Session> | null = null;
   private chromeConnection: Promise<void> | null = null;
+  private connectError: string | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, (response: JsonRpcMessage) => void>();
 
@@ -62,19 +69,37 @@ export class ChromeBridge {
    * Opens the Chrome connection ahead of the first tool call, so Chrome's approval prompt shows
    * while an agent is starting rather than timing out the agent's first browser action.
    */
-  connectToChrome(): void {
-    this.chromeConnection ??= this.request("tools/call", { name: "list_pages", arguments: {} }).then(
+  connectToChrome(): Promise<void> {
+    this.connectError = null;
+    return (this.chromeConnection ??= this.request("tools/call", { name: "list_pages", arguments: {} }).then(
       (response) => {
         const result = response.result as { isError?: boolean } | undefined;
         if (response.error || result?.isError) {
           this.options.log(`Chrome connection failed: ${JSON.stringify(response.error ?? result)}`);
+          this.connectError = response.error?.message ?? (result as { content?: { text?: string }[] }).content?.[0]?.text ?? null;
           this.chromeConnection = null;
         }
       },
       () => {
         this.chromeConnection = null;
       },
-    );
+    ));
+  }
+
+  /**
+   * Waits for Chrome to let us in; null once it has, or why not. Until the user has clicked Allow,
+   * every call hangs for the minute the server gives it, which is also when agents give up and only
+   * see that it timed out. So this answers a little sooner, with the reason.
+   */
+  async notConnected(waitMs = CONNECT_WAIT_MS): Promise<string | null> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), waitMs)));
+    const outcome = await Promise.race([this.connectToChrome(), late]);
+    clearTimeout(timer);
+    if (outcome === "late") return WAITING_FOR_ALLOW;
+    if (this.chromeConnection) return null;
+    const why = this.connectError ?? "Couldn't connect to Chrome.";
+    return /waiting for the browser connection/i.test(why) ? WAITING_FOR_ALLOW : why;
   }
 
   /** Handles one message from an agent. Returns the reply, or null for notifications. */
@@ -98,6 +123,9 @@ export class ChromeBridge {
     }
 
     const response = await this.request(message.method, message.params);
+    // Chrome was restarted, say, and asks the user again: the next call waits for that first.
+    const text = (response.result as { isError?: boolean; content?: { text?: string }[] } | undefined)?.isError ? JSON.stringify(response.result) : "";
+    if (/waiting for the browser connection|Could not connect to Chrome/i.test(text)) this.chromeConnection = null;
     return { ...response, id };
   }
 
