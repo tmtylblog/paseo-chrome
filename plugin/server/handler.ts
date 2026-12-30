@@ -1,15 +1,21 @@
 import { createHash } from "node:crypto";
 import { AD_SCREEN_LABEL, AD_SCREEN_REFUSAL, isAdScreen, type OffLimits } from "./ad-screens";
 import type { ChromeBridge, JsonRpcMessage } from "./chrome-bridge";
+import type { AgentIdentity } from "./http-endpoint";
 import type { SettingsStore } from "./settings";
 import type { TabGroupHints } from "./tab-groups";
 import { structuredPages, type StructuredPage, toolError, type TabOwnership } from "./tab-ownership";
 
 interface HandlerDeps {
-  bridge: Pick<ChromeBridge, "handle">;
+  bridge: Pick<ChromeBridge, "handle"> & Partial<Pick<ChromeBridge, "notConnected">>;
   settings: SettingsStore;
   ownership: TabOwnership;
   tabGroups: TabGroupHints;
+  /**
+   * Whether the browser the user picked for the agent's Paseo session includes their everyday
+   * Chrome, which then goes before the project's switch; null if there's no telling.
+   */
+  picked?: (project: string, who?: AgentIdentity) => Promise<boolean | null>;
   /** The pages agents must stay off. Only tests pass their own. */
   offLimits?: OffLimits;
 }
@@ -31,14 +37,18 @@ const MOVES = new Set(["navigate_page", "click", "drag", "fill", "fill_form", "p
  * switched off get no browser, with the tab restriction on agents only reach their own tabs, and
  * while scripts need approval, navigation can't be used to run them.
  */
-export function createHandler({ bridge, settings, ownership, tabGroups, offLimits = isAdScreen }: HandlerDeps) {
-  return async (message: JsonRpcMessage, project: string | null): Promise<JsonRpcMessage | null> => {
+export function createHandler({ bridge, settings, ownership, tabGroups, picked, offLimits = isAdScreen }: HandlerDeps) {
+  return async (message: JsonRpcMessage, project: string | null, _account?: string | null, who?: AgentIdentity): Promise<JsonRpcMessage | null> => {
     if (message.method !== "tools/call") return bridge.handle(message);
     if (!project) {
       // Every agent the plugin sets up says which project it's in.
       return toolError(message, "This Chrome connection doesn't say which Paseo project it belongs to.");
     }
-    if (!settings.isProjectEnabled(project)) {
+    const everyday = (await picked?.(project, who)) ?? null;
+    if (everyday === false && settings.isProjectEnabled(project)) {
+      return toolError(message, "The user has set this session to Agent Chrome, so their everyday Chrome isn't available to it. Use the Agent Chrome tools.");
+    }
+    if (!everyday && !settings.isProjectEnabled(project)) {
       return toolError(
         message,
         `Chrome is switched off for the "${project}" project. The user can switch it on in the Paseo Chrome extension.`,
@@ -52,6 +62,9 @@ export function createHandler({ bridge, settings, ownership, tabGroups, offLimit
 
     const { name, arguments: args = {} } = message.params as { name?: unknown; arguments?: Record<string, unknown> };
     if ((name === "new_page" || name === "navigate_page") && offLimits(args.url)) return toolError(message, AD_SCREEN_REFUSAL);
+
+    const notConnected = await bridge.notConnected?.();
+    if (notConnected) return toolError(message, notConnected);
 
     /** The reply as this project may see it. */
     const shown = (reply: JsonRpcMessage) => withoutAddresses(ownership.filter(message, reply, project, restrictToOwnTabs), pagesIn(reply), offLimits);

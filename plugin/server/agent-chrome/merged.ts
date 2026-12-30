@@ -24,9 +24,9 @@ export function withMergedAgentChrome(chrome: Handle, agentChrome: Handle, avail
         if (!enabled) return toolError(message, "Agent Chrome isn't available to this project on this PC.");
         return agentChrome({ ...message, params: { ...message.params, name: name.slice(MERGED_PREFIX.length) } }, project, account, who);
       }
-      return chrome(message, project);
+      return chrome(message, project, account, who);
     }
-    const reply = await chrome(message, project);
+    const reply = await chrome(message, project, account, who);
     if (!enabled || message.method !== "tools/list" || !reply) return reply;
     const result = reply.result as { tools?: unknown[]; nextCursor?: string } | undefined;
     // Only the last page of the list gets them, so paging clients see each tool once.
